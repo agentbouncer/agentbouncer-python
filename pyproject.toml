@@ -1,11 +1,12 @@
+# pyproject.toml
 [build-system]
 requires = ["hatchling>=1.25.0"]
 build-backend = "hatchling.build"
 
 [project]
-name = "agentbouncer-signer"
-version = "1.0.0"
-description = "Official Python SDK for signing AI agent and MCP requests verified by AgentBouncer (RFC 9421 / Web Bot Auth)"
+name = "agentbouncer-sdk"
+version = "1.1.0"
+description = "Official Python SDK for protecting FastMCP/FastAPI MCP servers and signing AI agent requests (RFC 9421, OAuth 2.1, Agent Passports)"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
@@ -15,6 +16,9 @@ authors = [
 keywords = [
   "agentbouncer",
   "mcp",
+  "fastmcp",
+  "fastapi",
+  "oauth",
   "ai-agent",
   "http-message-signatures",
   "web-bot-auth",
@@ -31,22 +35,26 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Topic :: Security :: Cryptography",
-  "Topic :: Software Development :: Libraries :: Python Modules",
+  "Topic :: Internet :: WWW/HTTP :: WSGI :: Middleware",
   "Typing :: Typed"
 ]
 dependencies = [
-  "cryptography>=42.0.0"
+  "cryptography>=42.0.0",
+  "httpx>=0.25.0"
 ]
 
 [project.optional-dependencies]
-httpx = ["httpx>=0.25.0"]
 requests = ["requests>=2.31.0"]
-dev = ["pytest>=8.0.0", "httpx>=0.27.0", "requests>=2.31.0"]
+dev = ["pytest>=8.0.0", "pytest-asyncio>=0.23.0", "requests>=2.31.0"]
 
 [project.urls]
 Homepage = "https://agentbouncer.io"
+Documentation = "https://agentbouncer.io/en/docs"
 Repository = "https://github.com/agentbouncer/agentbouncer-python"
 Issues = "https://github.com/agentbouncer/agentbouncer-python/issues"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/agentbouncer_signer"]
+packages = ["src/agentbouncer_sdk"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"

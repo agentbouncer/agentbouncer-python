@@ -50,7 +50,7 @@ def create_requests_auth(signer: AgentBouncerSigner, *, access_token: str | None
         from requests.auth import AuthBase
     except ImportError as exc:
         raise ImportError(
-            'requests is required for requests_auth(). Install it with: pip install "agentbouncer-signer[requests]"'
+            'requests is required for requests_auth(). Install it with: pip install "agentbouncer-sdk[requests]"'
         ) from exc
 
     class _RequestsAuth(AuthBase):

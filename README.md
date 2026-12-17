@@ -1,54 +1,96 @@
-# agentbouncer-signer
+# agentbouncer-sdk
 
-Official Python request signer for signing AI agent and MCP HTTP requests protected by [AgentBouncer](https://agentbouncer.io).
+Official Python server & client SDK for protecting **FastMCP**, **FastAPI**, and **Starlette** MCP servers—and signing outbound AI agent requests—with almost **zero per-request network latency**.
 
-Implements **RFC 9421** (HTTP Message Signatures with the `web-bot-auth` profile) and **RFC 9530** (`Content-Digest`), fully compatible with `@agentbouncer/sdk` on the server side.
+[![PyPI version](https://img.shields.io/pypi/v/agentbouncer-sdk.svg)](https://pypi.org/project/agentbouncer-sdk/)
+[![Python](https://img.shields.io/pypi/pyversions/agentbouncer-sdk.svg)](https://pypi.org/project/agentbouncer-sdk/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-neutral.svg)](./LICENSE)
+
+- **Website & Control Plane:** [agentbouncer.io](https://agentbouncer.io)
+- **Documentation:** [agentbouncer.io/en/docs](https://agentbouncer.io/en/docs)
+- **TypeScript / Node.js SDK:** [`@agentbouncer/sdk` on npm](https://www.npmjs.com/package/@agentbouncer/sdk)
+
+- **In-Process Verification (`< 0.5 ms`):** Syncs Ed25519-signed policy & key bundles (`agentbouncer-policy-bundle+jws`) in the background and evaluates every JSON-RPC call locally in memory.
+- **Open Standards:** **RFC 9421** HTTP Message Signatures (`web-bot-auth`), **RFC 9530** `Content-Digest`, **OAuth 2.1 / RFC 9728** `WWW-Authenticate` step-up challenges, Portable Agent Passports, `x402`, and mTLS/SPIFFE.
+- **SSE-Safe Pure ASGI Middleware:** Never buffers outgoing MCP SSE streams.
 
 ## Installation
 
 ```bash
-pip install agentbouncer-signer
+pip install agentbouncer-sdk
 ```
 
-Optional HTTP client extras:
+## Quick Start: Protect a FastMCP or FastAPI Server
 
-```bash
-pip install "agentbouncer-signer[httpx]"
-pip install "agentbouncer-signer[requests]"
-```
-
-## Quick Start
-
-### 1. With the Official Python MCP SDK (`httpx`)
+### With FastMCP
 
 ```python
-import json
-import os
-from mcp import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
-from agentbouncer_signer import AgentBouncerSigner
+import json, os
+from contextlib import asynccontextmanager
+from fastmcp import FastMCP
+from starlette.middleware import Middleware
+from agentbouncer_sdk import AgentBouncer, AgentBouncerMiddleware, FilePolicySnapshotStore
 
-signer = AgentBouncerSigner(
-    private_jwk=json.loads(os.environ["AGENT_PRIVATE_JWK"]),
-    signature_agent="https://agent.example.com",
-)
+mcp = FastMCP("my-protected-mcp")
 
-async def main():
-    async with streamablehttp_client(
-        "https://mcp.example.com/mcp",
-        auth=signer.httpx_auth(access_token=os.environ.get("USER_OAUTH_TOKEN")),
-    ) as (read_stream, write_stream, _):
-        async with ClientSession(read_stream, write_stream) as session:
-            await session.initialize()
-            tools = await session.list_tools()
-            print(tools)
+@mcp.tool()
+def search_docs(query: str) -> str:
+    return f"Results for {query}"
+
+bouncer: AgentBouncer | None = None
+
+@asynccontextmanager
+async def lifespan(app):
+    global bouncer
+    bouncer = await AgentBouncer.create(
+        project_id=os.environ["AGENTBOUNCER_PROJECT_ID"],
+        api_key=os.environ["AGENTBOUNCER_API_KEY"],
+        trusted_bundle_public_keys=json.loads(os.environ["AGENTBOUNCER_BUNDLE_KEYS"]),
+        snapshot_store=FilePolicySnapshotStore("./.cache/policy-bundle.jws"),
+        public_origin="https://mcp.example.com",
+        telemetry=True,
+    )
+    app.user_middleware.insert(0, Middleware(AgentBouncerMiddleware, bouncer=bouncer, mcp_paths="/mcp"))
+    app.middleware_stack = app.build_middleware_stack()
+    yield
+    await bouncer.aclose()
+
+app = mcp.http_app(path="/mcp", lifespan=lifespan)
 ```
 
-### 2. With `httpx` (Async or Sync)
+### With FastAPI / Starlette
+
+```python
+import json, os
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, Request
+from agentbouncer_sdk import AgentBouncer, AgentBouncerMiddleware, FilePolicySnapshotStore, get_mcp_verification
+
+STATE: dict[str, AgentBouncer] = {}
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    STATE["bouncer"] = await AgentBouncer.create(
+        project_id=os.environ["AGENTBOUNCER_PROJECT_ID"],
+        api_key=os.environ["AGENTBOUNCER_API_KEY"],
+        trusted_bundle_public_keys=json.loads(os.environ["AGENTBOUNCER_BUNDLE_KEYS"]),
+        snapshot_store=FilePolicySnapshotStore("./.cache/policy-bundle.jws"),
+        public_origin="https://mcp.example.com",
+        telemetry=True,
+    )
+    yield
+    await STATE["bouncer"].aclose()
+
+app = FastAPI(lifespan=lifespan)
+
+# Or pass a lazy proxy / initialize at startup before uvicorn.run()
+```
+
+## Signing Outbound Requests (`httpx` / Python MCP Client)
 
 ```python
 import httpx
-from agentbouncer_signer import AgentBouncerSigner
+from agentbouncer_sdk import AgentBouncerSigner
 
 signer = AgentBouncerSigner(
     private_jwk=PRIVATE_JWK,
@@ -56,59 +98,9 @@ signer = AgentBouncerSigner(
 )
 
 async with httpx.AsyncClient(auth=signer.httpx_auth()) as client:
-    res = await client.post("https://api.example.com/v1/orders", json={"sku": "pro-plan"})
-    res.raise_for_status()
-```
-
-### 3. With `requests`
-
-```python
-import requests
-from agentbouncer_signer import AgentBouncerSigner
-
-signer = AgentBouncerSigner(
-    private_jwk=PRIVATE_JWK,
-    signature_agent="https://agent.example.com",
-)
-
-res = requests.post(
-    "https://api.example.com/v1/orders",
-    json={"sku": "pro-plan"},
-    auth=signer.requests_auth(),
-)
-```
-
-### 4. Framework-agnostic (`sign` / `sign_json`)
-
-```python
-from agentbouncer_signer import AgentBouncerSigner
-
-signer = AgentBouncerSigner(
-    private_jwk=PRIVATE_JWK,
-    key_id="proj-key-1",  # optional if "kid" is inside private_jwk
-    signature_agent="https://agent.example.com",
-    expires_in_ms=60_000,
-)
-
-signed = signer.sign_json(
-    url="https://mcp.example.com/mcp",
-    method="POST",
-    json_data={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
-    access_token="optional-user-oauth-jwt",
-)
-
-# signed.headers -> dict with Signature, Signature-Input, Signature-Agent, Content-Digest, Content-Type
-# signed.body    -> exact UTF-8 bytes matching Content-Digest
-```
-
-## Generating an Ed25519 Keypair (for local testing)
-
-```python
-from agentbouncer_signer import generate_ed25519_jwk_pair
-
-private_jwk, public_jwk = generate_ed25519_jwk_pair(kid="my-agent-key-1")
+    res = await client.post("https://mcp.example.com/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"})
 ```
 
 ## License
 
-MIT
+MIT © [AgentBouncer](https://agentbouncer.io)

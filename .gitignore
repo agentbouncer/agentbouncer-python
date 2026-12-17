@@ -1,11 +1,31 @@
-.venv/
-venv/
-dist/
-build/
-*.egg-info/
+# Python
 __pycache__/
 *.py[cod]
+*.egg-info/
+.eggs/
+dist/
+build/
+*.whl
+*.tar.gz
+
+# Virtual environments
+.venv/
+venv/
+
+# Testing / linters / typecheck
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+htmlcov/
+
+# Secrets & local cache
 .env
+.env.*
+.cache/
+*.jws
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/
