@@ -30,7 +30,7 @@ from .stores import (
 from .telemetry import TelemetryBuffer
 from .types import CustomPassportVerifier, PolicyBundleSnapshot, VerificationResult
 
-SDK_VERSION = "1.1.1"
+SDK_VERSION = "1.1.2"
 _SENSITIVE_HEADERS = frozenset({"authorization", "cookie", "set-cookie", "proxy-authorization", "x-api-key", "x-auth-token"})
 _BEARER_STRICT_RE = re.compile(r"^Bearer[ \t]+([^\s]+)$", re.IGNORECASE)
 _TIER2_SCHEMES = frozenset(

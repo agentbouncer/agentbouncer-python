@@ -353,7 +353,8 @@ async def verify_http_signature(
             else:
                 if comp_name not in verify_headers:
                     raise ValueError("missing_covered_header")
-                base_lines.append(f"{sf_string(comp_name)}: {verify_headers[comp_name].strip(' \t')}")
+                hdr_val = verify_headers[comp_name].strip(" \t")
+                base_lines.append(f"{sf_string(comp_name)}: {hdr_val}")
 
         base_lines.append(f'"@signature-params": {parsed_input["canonical_sig_params"]}')
         sig_base = "\n".join(base_lines).encode("utf-8")
