@@ -43,7 +43,7 @@ class PolicyBundleManager:
         sync_interval_ms: int = 30_000,
         max_offline_ms: int = 86_400_000,
         http_client: httpx.AsyncClient | None = None,
-        on_sync_error: Callable[[ BaseException ], None] | None = None,
+        on_sync_error: Callable[[BaseException], None] | None = None,
     ) -> None:
         if sync_interval_ms < 1000 or max_offline_ms <= 0:
             raise ValueError("invalid_bundle_manager_options")
@@ -69,6 +69,7 @@ class PolicyBundleManager:
         self._task: asyncio.Task[None] | None = None
         self._refresh_lock = asyncio.Lock()
         self._next_refresh_at_ms = 0
+        self._started = False
         self._closed = False
 
     def _report(self, err: BaseException) -> None:
@@ -78,7 +79,7 @@ class PolicyBundleManager:
             except Exception:
                 pass
 
-    def _validate(self, signed: str) -> tuple[dict[str, Any], str]:
+    def _validate(self, signed: str, *, check_rollback: bool = True) -> tuple[dict[str, Any], str]:
         if len(signed.encode("utf-8")) > MAX_SNAPSHOT_BYTES:
             raise ValueError("snapshot_too_large")
 
@@ -107,7 +108,7 @@ class PolicyBundleManager:
         if parse_iso_ms(bundle["generatedAt"]) > now_ms + 30_000:
             raise ValueError("bundle_generated_in_future")
 
-        if self._bundle is not None:
+        if check_rollback and self._bundle is not None:
             prev_seq = int(self._bundle["bundleSequence"])
             inc_seq = int(bundle["bundleSequence"])
             if inc_seq < prev_seq:
@@ -132,7 +133,7 @@ class PolicyBundleManager:
     async def start(self) -> None:
         if self._closed:
             raise RuntimeError("bundle_manager_closed")
-        if self._task is not None:
+        if self._started:
             return
 
         cached = await self._store.load()
@@ -144,10 +145,17 @@ class PolicyBundleManager:
                 self._report(err)
 
         if self._bootstrap:
-            bundle, kid = self._validate(self._bootstrap)
-            self._assert_usable(bundle)
-            await self._store.save(self._bootstrap)
-            self._install(bundle, self._bootstrap, kid, None)
+            bundle, kid = self._validate(self._bootstrap, check_rollback=False)
+            should_install_bootstrap = (
+                self._bundle is None or int(bundle["bundleSequence"]) > int(self._bundle["bundleSequence"])
+            )
+            if should_install_bootstrap:
+                try:
+                    self._assert_usable(bundle)
+                    await self._store.save(self._bootstrap)
+                    self._install(bundle, self._bootstrap, kid, None)
+                except Exception as err:
+                    self._report(err)
 
         usable = False
         if self._bundle is not None:
@@ -163,6 +171,7 @@ class PolicyBundleManager:
             asyncio.create_task(self._safe_bg_refresh())
 
         self.get_snapshot()
+        self._started = True
         if self._sync_mode == "background":
             self._task = asyncio.create_task(self._poll_loop())
 

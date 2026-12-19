@@ -4,11 +4,13 @@ from __future__ import annotations
 import json
 import re
 import time
-from typing import Any, Awaitable, Callable, Mapping, Sequence
+from typing import Any, Awaitable, Callable, Literal, Mapping, Sequence
 from urllib.parse import urlsplit
 
 from .contracts import canonical_signature_agent
 from .jwk_crypto import (
+    SUPPORTED_JWS_ALGS,
+    b64url_decode,
     compute_jwk_thumbprint,
     decode_unverified_jwt,
     parse_iso_ms,
@@ -20,6 +22,10 @@ from .types import (
     OAuthResult,
     PassportVerifierContext,
 )
+
+AgentKitVerifier = Callable[[str, str, str], Awaitable[dict[str, Any]]]
+
+_SAFE_SKYFIRE_ALGS = ("EdDSA", "ES256", "ES384", "ES512", "RS256", "RS384", "RS512", "PS256")
 
 
 def _is_compatible_typ(configured: str, actual_typ: str | None) -> bool:
@@ -107,21 +113,20 @@ def verify_local_oauth_token(bundle: Mapping[str, Any], raw_token: str | None) -
         if not all(req in scopes for req in issuer.get("requiredScopes", [])):
             raise ValueError("missing_required_scopes")
 
-        client_id = None
+        client_id: str | None = None
         for ck in ("client_id", "azp", "appid"):
-            if isinstance(payload.get(ck), str):
-                client_id = payload[ck][:300]
+            raw_cid = payload.get(ck)
+            if isinstance(raw_cid, str):
+                client_id = raw_cid[:300]
                 break
 
         actor = None
         act = payload.get("act")
         if isinstance(act, dict):
-            a_sub = act.get("sub").strip()[:300] if isinstance(act.get("sub"), str) and act.get("sub").strip() else None
-            a_cid = (
-                act.get("client_id").strip()[:300]
-                if isinstance(act.get("client_id"), str) and act.get("client_id").strip()
-                else None
-            )
+            raw_a_sub = act.get("sub")
+            raw_a_cid = act.get("client_id")
+            a_sub = raw_a_sub.strip()[:300] if isinstance(raw_a_sub, str) and raw_a_sub.strip() else None
+            a_cid = raw_a_cid.strip()[:300] if isinstance(raw_a_cid, str) and raw_a_cid.strip() else None
             if a_sub or a_cid:
                 actor = {"sub": a_sub or a_cid, "clientId": a_cid}
 
@@ -145,6 +150,124 @@ def verify_local_oauth_token(bundle: Mapping[str, Any], raw_token: str | None) -
         return OAuthResult(status="invalid", issuer=issuer["issuer"], error="Access token validation failed")
 
 
+def _decode_agentkit_payload(raw_header: str) -> dict[str, Any] | None:
+    trimmed = raw_header.strip()
+    if not trimmed or len(trimmed) > 16_384:
+        return None
+    try:
+        if trimmed.startswith("{"):
+            parsed = json.loads(trimmed)
+            return parsed if isinstance(parsed, dict) else None
+        decoded = b64url_decode(trimmed).decode("utf-8")
+        if decoded.startswith("{"):
+            parsed = json.loads(decoded)
+            return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+    return None
+
+
+async def _inspect_world_agentkit(
+    *,
+    raw_header: str | None,
+    url: str,
+    method: str,
+    expected_host: str,
+    verifier: AgentKitVerifier | None,
+) -> AgentPassportEvidence | None:
+    if not raw_header:
+        return None
+
+    parsed = _decode_agentkit_payload(raw_header) or {}
+    raw_addr = parsed.get("address")
+    address = raw_addr.strip()[:128] if isinstance(raw_addr, str) else None
+    raw_chain = parsed.get("chainId")
+    chain_id = str(raw_chain)[:64] if isinstance(raw_chain, (str, int)) and not isinstance(raw_chain, bool) else None
+    raw_domain = parsed.get("domain")
+    domain = raw_domain.strip()[:255] if isinstance(raw_domain, str) else None
+
+    if domain and domain.lower() != expected_host:
+        return AgentPassportEvidence(
+            "world_agentkit",
+            "HUMAN_BACKED_WALLET",
+            "header",
+            "invalid",
+            "world-agentbook",
+            subject=address,
+            score=0,
+            claims={"reason": "domain_mismatch", "domain": domain, "expectedHost": expected_host},
+        )
+
+    raw_exp = parsed.get("expirationTime")
+    if isinstance(raw_exp, str):
+        try:
+            exp_ms = parse_iso_ms(raw_exp)
+        except Exception:
+            exp_ms = 0
+        if exp_ms <= int(time.time() * 1000) - 30_000:
+            return AgentPassportEvidence(
+                "world_agentkit",
+                "HUMAN_BACKED_WALLET",
+                "header",
+                "invalid",
+                "world-agentbook",
+                subject=address,
+                score=0,
+                claims={"reason": "expired"},
+            )
+
+    if verifier is not None:
+        try:
+            checked = await verifier(raw_header, url, method)
+            if not checked.get("verified"):
+                return AgentPassportEvidence(
+                    "world_agentkit",
+                    "HUMAN_BACKED_WALLET",
+                    "header",
+                    "invalid",
+                    "world-agentbook",
+                    subject=checked.get("walletAddress") or address,
+                    score=0,
+                    claims={
+                        "reason": checked.get("reason") or "verification_failed",
+                        "chainId": checked.get("chainId") or chain_id,
+                    },
+                )
+            human_id = checked.get("humanId")
+            return AgentPassportEvidence(
+                "world_agentkit",
+                "HUMAN_BACKED_WALLET",
+                "header",
+                "verified",
+                "world-agentbook",
+                subject=checked.get("walletAddress") or address,
+                human_id=human_id,
+                score=90 if human_id else 70,
+                claims={"chainId": checked.get("chainId") or chain_id, "humanBacked": bool(human_id)},
+            )
+        except Exception:
+            return AgentPassportEvidence(
+                "world_agentkit",
+                "HUMAN_BACKED_WALLET",
+                "header",
+                "invalid",
+                "world-agentbook",
+                subject=address,
+                score=0,
+                claims={"reason": "verifier_error"},
+            )
+
+    return AgentPassportEvidence(
+        "world_agentkit",
+        "HUMAN_BACKED_WALLET",
+        "header",
+        "presented",
+        "world-agentbook",
+        subject=address,
+        claims={"chainId": chain_id, "domain": domain},
+    )
+
+
 def _inspect_portable_passport(
     *,
     raw_header: str | None,
@@ -165,8 +288,9 @@ def _inspect_portable_passport(
         issuer_name = unv_payload.get("iss")
         if not isinstance(issuer_name, str) or not issuer_name:
             raise ValueError("missing_iss")
-        if isinstance(unv_payload.get("passport_scheme"), str) and unv_payload["passport_scheme"].strip():
-            unverified_scheme = unv_payload["passport_scheme"].strip()[:80]
+        raw_ps = unv_payload.get("passport_scheme")
+        if isinstance(raw_ps, str) and raw_ps.strip():
+            unverified_scheme = raw_ps.strip()[:80]
     except Exception:
         return AgentPassportEvidence("portable_jwt_passport", "PORTABLE_PASSPORT", "header", "invalid", "unknown", score=0, claims={"reason": "malformed_passport_jwt"})
 
@@ -191,8 +315,10 @@ def _inspect_portable_passport(
         if payload.get("iss") != trusted["issuer"] or not isinstance(exp, (int, float)) or exp < now_sec - 30 or not isinstance(sub, str) or not sub:
             raise ValueError("invalid_claims")
 
-        cnf = payload.get("cnf") if isinstance(payload.get("cnf"), dict) else None
-        has_pop = (isinstance(cnf, dict) and isinstance(cnf.get("jkt"), str)) or isinstance(payload.get("sig_agent"), str)
+        raw_cnf = payload.get("cnf")
+        cnf = raw_cnf if isinstance(raw_cnf, dict) else None
+        raw_sig_agent_claim = payload.get("sig_agent")
+        has_pop = (isinstance(cnf, dict) and isinstance(cnf.get("jkt"), str)) or isinstance(raw_sig_agent_claim, str)
 
         aud = payload.get("aud")
         if aud is not None:
@@ -213,15 +339,17 @@ def _inspect_portable_passport(
             if not signer_jwk_thumbprint or cnf["jkt"] != signer_jwk_thumbprint:
                 return AgentPassportEvidence(scheme, "PORTABLE_PASSPORT", "header", "invalid", trusted["issuer"], subject=sub[:300], score=0, claims={"reason": "cnf_jkt_mismatch"})
 
-        if isinstance(payload.get("sig_agent"), str):
-            exp_sig = canonical_signature_agent(payload["sig_agent"])
+        if isinstance(raw_sig_agent_claim, str):
+            exp_sig = canonical_signature_agent(raw_sig_agent_claim)
             if not signature_agent or canonical_signature_agent(signature_agent) != exp_sig:
                 return AgentPassportEvidence(scheme, "PORTABLE_PASSPORT", "header", "invalid", trusted["issuer"], subject=sub[:300], score=0, claims={"reason": "signature_agent_mismatch"})
 
         raw_score = payload.get("score")
         score = max(0, min(100, round(raw_score))) if isinstance(raw_score, (int, float)) else 85
-        human_id = payload["human_id"][:300] if isinstance(payload.get("human_id"), str) else None
-        a_type = payload["assertion_type"][:80] if isinstance(payload.get("assertion_type"), str) else "PORTABLE_PASSPORT"
+        raw_hid = payload.get("human_id")
+        human_id = raw_hid[:300] if isinstance(raw_hid, str) else None
+        raw_atype = payload.get("assertion_type")
+        a_type = raw_atype[:80] if isinstance(raw_atype, str) else "PORTABLE_PASSPORT"
 
         return AgentPassportEvidence(
             scheme, a_type, "header", "verified", trusted["issuer"], subject=sub[:300], human_id=human_id, score=score, claims={"popBound": has_pop}
@@ -240,6 +368,7 @@ async def resolve_request_passports(
     headers: Mapping[str, str],
     url: str,
     method: str,
+    agent_kit_verifier: AgentKitVerifier | None = None,
     passport_verifiers: Sequence[CustomPassportVerifier] | None = None,
 ) -> list[AgentPassportEvidence]:
     now_ms = int(time.time() * 1000)
@@ -304,6 +433,32 @@ async def resolve_request_passports(
     if portable:
         passports.append(portable)
 
+    agentkit = await _inspect_world_agentkit(
+        raw_header=lower_headers.get("agentkit") or lower_headers.get("x-agentkit"),
+        url=url,
+        method=method,
+        expected_host=expected_host,
+        verifier=agent_kit_verifier,
+    )
+    if agentkit:
+        passports.append(agentkit)
+
+    card_url = (lower_headers.get("a2a-agent-card") or lower_headers.get("x-a2a-agent-card") or "").strip()
+    has_verified_a2a = any(p.scheme == "a2a_signed_card" and p.status == "verified" for p in passports)
+    if card_url and not has_verified_a2a:
+        parsed_card = urlsplit(card_url)
+        if parsed_card.scheme == "https" and parsed_card.hostname:
+            passports.append(
+                AgentPassportEvidence(
+                    "a2a_card_hint",
+                    "UNVERIFIED_CARD_HINT",
+                    "header",
+                    "presented",
+                    f"https://{parsed_card.netloc}",
+                    subject=card_url[:500],
+                )
+            )
+
     if passport_verifiers:
         ctx = PassportVerifierContext(
             headers=lower_headers,
@@ -363,10 +518,54 @@ def create_mtls_header_verifier(
 
 def create_payment_passport_verifier(
     *,
+    skyfire_issuer: Mapping[str, Any] | None = None,
     x402_verifier: Callable[[str, str, str], Awaitable[dict[str, Any]]] | None = None,
 ) -> CustomPassportVerifier:
     async def _verifier(ctx: PassportVerifierContext) -> list[AgentPassportEvidence] | None:
         evidences: list[AgentPassportEvidence] = []
+
+        skyfire_token = (ctx.headers.get("skyfire-pay-id") or "").strip()
+        if skyfire_token and len(skyfire_token) <= 16_384:
+            if skyfire_issuer is not None:
+                iss_expected = str(skyfire_issuer["issuer"])
+                aud_expected = skyfire_issuer.get("audience")
+                algs = [a for a in (skyfire_issuer.get("algorithms") or _SAFE_SKYFIRE_ALGS) if a in SUPPORTED_JWS_ALGS]
+                jwks_keys = skyfire_issuer.get("jwks", {}).get("keys", [])
+                try:
+                    _, payload_bytes = verify_compact_jws_with_jwks(skyfire_token, jwks_keys, algs)
+                    payload = json.loads(payload_bytes.decode("utf-8"))
+                    now_sec = time.time()
+                    exp = payload.get("exp")
+                    sub = payload.get("sub")
+                    if payload.get("iss") != iss_expected or not isinstance(exp, (int, float)) or exp < now_sec - 30 or not isinstance(sub, str) or not sub:
+                        raise ValueError("invalid_skyfire_claims")
+                    if isinstance(aud_expected, str) and aud_expected:
+                        aud = payload.get("aud")
+                        auds = aud if isinstance(aud, list) else ([aud] if isinstance(aud, str) else [])
+                        if aud_expected not in auds:
+                            raise ValueError("skyfire_aud_mismatch")
+                    raw_sky_hid = payload.get("hid")
+                    hid = raw_sky_hid[:300] if isinstance(raw_sky_hid, str) else None
+                    evidences.append(
+                        AgentPassportEvidence("skyfire_kya", "PAYMENT_KYA_TOKEN", "header", "verified", iss_expected, subject=sub[:300], human_id=hid, score=90)
+                    )
+                except Exception:
+                    evidences.append(
+                        AgentPassportEvidence("skyfire_kya", "PAYMENT_KYA_TOKEN", "header", "invalid", iss_expected, score=0, claims={"reason": "skyfire_jwt_invalid"})
+                    )
+            else:
+                try:
+                    _, unv = decode_unverified_jwt(skyfire_token)
+                    raw_iss = unv.get("iss")
+                    raw_sub = unv.get("sub")
+                    iss_name = raw_iss[:200] if isinstance(raw_iss, str) else "skyfire"
+                    sub_name = raw_sub[:300] if isinstance(raw_sub, str) else None
+                    evidences.append(AgentPassportEvidence("skyfire_kya", "PAYMENT_KYA_TOKEN", "header", "presented", iss_name, subject=sub_name))
+                except Exception:
+                    evidences.append(
+                        AgentPassportEvidence("skyfire_kya", "PAYMENT_KYA_TOKEN", "header", "invalid", "skyfire", score=0, claims={"reason": "malformed_skyfire_token"})
+                    )
+
         x402_hdr = (ctx.headers.get("payment-signature") or ctx.headers.get("x-payment") or "").strip()
         if x402_hdr and len(x402_hdr) <= 16_384:
             if x402_verifier:

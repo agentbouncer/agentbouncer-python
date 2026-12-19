@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, MutableMapping, Sequence
 from urllib.parse import urlsplit
 
 from .client import AgentBouncer, get_required_oauth_scopes, is_oauth_required, is_oauth_scope_denied
@@ -37,15 +37,18 @@ def _extract_single_rpc_op(entry: Any) -> ExtractedMcpOperation | None:
     method = raw_method.strip()[:120]
     raw_id = entry.get("id")
     rpc_id = raw_id if isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool) else None
-    params = entry.get("params") if isinstance(entry.get("params"), dict) else {}
+    raw_params = entry.get("params")
+    params: dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
 
     tool: str | None = None
-    if method == "tools/call" and isinstance(params.get("name"), str) and params["name"].strip():
-        tool = params["name"].strip()[:120]
-    elif method == "prompts/get" and isinstance(params.get("name"), str) and params["name"].strip():
-        tool = f"prompt:{params['name'].strip()[:110]}"
-    elif method == "resources/read" and isinstance(params.get("uri"), str) and params["uri"].strip():
-        tool = f"resource:{params['uri'].strip()[:110]}"
+    raw_name = params.get("name")
+    raw_uri = params.get("uri")
+    if method == "tools/call" and isinstance(raw_name, str) and raw_name.strip():
+        tool = raw_name.strip()[:120]
+    elif method == "prompts/get" and isinstance(raw_name, str) and raw_name.strip():
+        tool = f"prompt:{raw_name.strip()[:110]}"
+    elif method == "resources/read" and isinstance(raw_uri, str) and raw_uri.strip():
+        tool = f"resource:{raw_uri.strip()[:110]}"
 
     return ExtractedMcpOperation(json_rpc_id=rpc_id, method=method, action=method, tool=tool)
 
@@ -358,7 +361,12 @@ class AgentBouncerMiddleware:
         clean = path.rstrip("/") or "/"
         return path in self._paths or clean in self._paths
 
-    async def __call__(self, scope: dict[str, Any], receive: Callable[..., Any], send: Callable[..., Any]) -> None:
+    async def __call__(
+        self,
+        scope: MutableMapping[str, Any],
+        receive: Callable[..., Any],
+        send: Callable[..., Any],
+    ) -> None:
         if scope.get("type") != "http" or not self._matches_path(scope.get("path", "/")):
             await self.app(scope, receive, send)
             return
@@ -368,7 +376,6 @@ class AgentBouncerMiddleware:
             await self._send_raw(send, 204, _CORS_HEADERS, b"")
             return
 
-        # Reconstruct incoming URL and headers
         headers_dict: dict[str, str] = {}
         for k_bytes, v_bytes in scope.get("headers") or []:
             k_str = k_bytes.decode("latin-1").lower()
@@ -383,8 +390,8 @@ class AgentBouncerMiddleware:
 
         client_tuple = scope.get("client")
         socket_ip = client_tuple[0] if isinstance(client_tuple, (tuple, list)) and client_tuple else None
+        resolved_ip = self.bouncer.resolve_client_ip(headers_dict, socket_ip=socket_ip)
 
-        # Stream-read request body with strict max_body_bytes enforcement
         chunks: list[bytes] = []
         total = 0
         more_body = True
@@ -416,7 +423,7 @@ class AgentBouncerMiddleware:
             resource_metadata_url=self._resource_metadata_url,
             max_body_bytes=self._max_body_bytes,
             allow_batch=self._allow_batch,
-            client_ip=socket_ip,
+            client_ip=resolved_ip,
         )
 
         if not guard.allowed and guard.denial_response is not None:
@@ -428,7 +435,7 @@ class AgentBouncerMiddleware:
             return
 
         scope.setdefault("state", {})
-        if isinstance(scope["state"], dict):
+        if isinstance(scope["state"], MutableMapping):
             scope["state"]["agentbouncer_verification"] = guard.verification
             scope["state"]["agentbouncer_operations"] = guard.operations
 
@@ -445,7 +452,7 @@ class AgentBouncerMiddleware:
             await self.app(scope, _replay_receive, send)
             return
 
-        async def _cors_send(message: dict[str, Any]) -> None:
+        async def _cors_send(message: MutableMapping[str, Any]) -> None:
             if message["type"] == "http.response.start":
                 raw_hdrs = list(message.get("headers") or [])
                 present = {k.decode("latin-1").lower() for k, _ in raw_hdrs}

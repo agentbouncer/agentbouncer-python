@@ -139,6 +139,15 @@ def parse_policy_bundle(raw: Any) -> dict[str, Any]:
             rule.setdefault("requiredPassports", [])
             rule.setdefault("requireFreshSnapshot", False)
 
+            needs_sig = cred in ("signature", "signature_and_oauth")
+            needs_oauth = cred in ("oauth", "signature_and_oauth")
+            if rule["providerTiers"] and not needs_sig:
+                raise ValueError("provider_tiers_require_signature")
+            if rule["projectKeyScopes"] and not needs_sig:
+                raise ValueError("project_key_scopes_require_signature")
+            if rule["oauthScopes"] and not needs_oauth:
+                raise ValueError("oauth_scopes_require_oauth")
+
     oauth_issuers = raw.get("oauthIssuers", [])
     if not isinstance(oauth_issuers, list) or len(oauth_issuers) > 100:
         raise ValueError("invalid_oauth_issuers")

@@ -151,14 +151,15 @@ def load_public_jwk_verifier(
     Return (canonical_alg, verify_fn(data, sig) -> bool) from a public JWK.
     Supports both JWS alg names (EdDSA, ES256..512, RS256..512, PS256..512)
     and RFC 9421 alg names (ed25519, ecdsa-p256-sha256, ecdsa-p384-sha384, rsa-pss-sha512, rsa-v1_5-sha256).
+    Enforces strict compatibility when both JWK 'alg' and 'expected_alg' are specified.
     """
     kty = jwk.get("kty")
-    jwk_alg = jwk.get("alg")
-    alg = expected_alg or jwk_alg
+    jwk_alg = jwk.get("alg") if isinstance(jwk.get("alg"), str) else None
 
     if kty == "OKP" and jwk.get("crv") == "Ed25519":
-        if alg not in (None, "EdDSA", "Ed25519", "ed25519"):
-            raise ValueError(f"Incompatible Ed25519 alg: {alg}")
+        valid_ed = (None, "EdDSA", "Ed25519", "ed25519")
+        if jwk_alg not in valid_ed or expected_alg not in valid_ed:
+            raise ValueError(f"Incompatible Ed25519 alg: {expected_alg or jwk_alg}")
         pub = ed25519.Ed25519PublicKey.from_public_bytes(b64url_decode(jwk["x"]))
 
         def _verify_ed(data: bytes, sig: bytes) -> bool:
@@ -173,17 +174,20 @@ def load_public_jwk_verifier(
     if kty == "EC":
         crv = jwk.get("crv")
         if crv == "P-256":
-            if alg not in (None, "ES256", "ecdsa-p256-sha256"):
+            valid_p256 = (None, "ES256", "ecdsa-p256-sha256")
+            if jwk_alg not in valid_p256 or expected_alg not in valid_p256:
                 raise ValueError("Incompatible P-256 alg")
             curve: ec.EllipticCurve = ec.SECP256R1()
             hash_alg: hashes.HashAlgorithm = hashes.SHA256()
             coord_size, norm_alg = 32, "ecdsa-p256-sha256"
         elif crv == "P-384":
-            if alg not in (None, "ES384", "ecdsa-p384-sha384"):
+            valid_p384 = (None, "ES384", "ecdsa-p384-sha384")
+            if jwk_alg not in valid_p384 or expected_alg not in valid_p384:
                 raise ValueError("Incompatible P-384 alg")
             curve, hash_alg, coord_size, norm_alg = ec.SECP384R1(), hashes.SHA384(), 48, "ecdsa-p384-sha384"
         elif crv == "P-521":
-            if alg not in (None, "ES512"):
+            valid_p521 = (None, "ES512", "ecdsa-p521-sha512")
+            if jwk_alg not in valid_p521 or expected_alg not in valid_p521:
                 raise ValueError("Incompatible P-521 alg")
             curve, hash_alg, coord_size, norm_alg = ec.SECP521R1(), hashes.SHA512(), 66, "ES512"
         else:
@@ -206,14 +210,17 @@ def load_public_jwk_verifier(
 
     if kty == "RSA":
         rsa_pub = rsa.RSAPublicNumbers(b64url_to_int(jwk["e"]), b64url_to_int(jwk["n"])).public_key()
-        effective = alg or "PS512"
         rsa_map: dict[str, tuple[str, Any, hashes.HashAlgorithm]] = {
             "RS256": ("rsa-v1_5-sha256", padding.PKCS1v15(), hashes.SHA256()),
             "rsa-v1_5-sha256": ("rsa-v1_5-sha256", padding.PKCS1v15(), hashes.SHA256()),
             "RS384": ("RS384", padding.PKCS1v15(), hashes.SHA384()),
+            "rsa-v1_5-sha384": ("RS384", padding.PKCS1v15(), hashes.SHA384()),
             "RS512": ("RS512", padding.PKCS1v15(), hashes.SHA512()),
+            "rsa-v1_5-sha512": ("RS512", padding.PKCS1v15(), hashes.SHA512()),
             "PS256": ("PS256", padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32), hashes.SHA256()),
+            "rsa-pss-sha256": ("PS256", padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32), hashes.SHA256()),
             "PS384": ("PS384", padding.PSS(mgf=padding.MGF1(hashes.SHA384()), salt_length=48), hashes.SHA384()),
+            "rsa-pss-sha384": ("PS384", padding.PSS(mgf=padding.MGF1(hashes.SHA384()), salt_length=48), hashes.SHA384()),
             "PS512": (
                 "rsa-pss-sha512",
                 padding.PSS(mgf=padding.MGF1(hashes.SHA512()), salt_length=64),
@@ -225,8 +232,14 @@ def load_public_jwk_verifier(
                 hashes.SHA512(),
             ),
         }
-        if effective not in rsa_map:
-            raise ValueError(f"Unsupported RSA alg: {effective}")
+        if jwk_alg is not None and jwk_alg not in rsa_map:
+            raise ValueError(f"Unsupported RSA JWK alg: {jwk_alg}")
+        if expected_alg is not None and expected_alg not in rsa_map:
+            raise ValueError(f"Unsupported RSA expected alg: {expected_alg}")
+        if jwk_alg is not None and expected_alg is not None and rsa_map[jwk_alg][0] != rsa_map[expected_alg][0]:
+            raise ValueError(f"RSA alg mismatch between JWK ({jwk_alg}) and signature ({expected_alg})")
+
+        effective = expected_alg or jwk_alg or "PS512"
         norm_alg, pad, h_alg = rsa_map[effective]
 
         def _verify_rsa(data: bytes, sig: bytes) -> bool:

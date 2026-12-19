@@ -1,3 +1,4 @@
+#/src/agentbouncer_sdk/integrations.py
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Generator
@@ -17,7 +18,7 @@ def create_httpx_auth(signer: AgentBouncerSigner, *, access_token: str | None = 
         import httpx
     except ImportError as exc:
         raise ImportError(
-            'httpx is required for httpx_auth(). Install it with: pip install "agentbouncer-signer[httpx]"'
+            'httpx is required for httpx_auth(). Install it with: pip install "agentbouncer-sdk"'
         ) from exc
 
     class _HttpxAuth(httpx.Auth):

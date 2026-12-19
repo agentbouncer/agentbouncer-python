@@ -15,8 +15,8 @@ from .bundle_manager import PolicyBundleManager
 from .digest import DigestBody, body_to_bytes, verify_raw_content_digest_header
 from .errors import AgentBouncerDeniedError
 from .http_signature import verify_http_signature
-from .jwk_crypto import now_iso_utc
-from .oauth_and_passports import resolve_request_passports, verify_local_oauth_token
+from .jwk_crypto import now_iso_utc, parse_iso_ms
+from .oauth_and_passports import AgentKitVerifier, resolve_request_passports, verify_local_oauth_token
 from .policy import evaluate_policy
 from .stores import (
     MemoryPolicySnapshotStore,
@@ -30,7 +30,7 @@ from .stores import (
 from .telemetry import TelemetryBuffer
 from .types import CustomPassportVerifier, PolicyBundleSnapshot, VerificationResult
 
-SDK_VERSION = "1.1.0"
+SDK_VERSION = "1.1.1"
 _SENSITIVE_HEADERS = frozenset({"authorization", "cookie", "set-cookie", "proxy-authorization", "x-api-key", "x-auth-token"})
 _BEARER_STRICT_RE = re.compile(r"^Bearer[ \t]+([^\s]+)$", re.IGNORECASE)
 _TIER2_SCHEMES = frozenset(
@@ -81,6 +81,7 @@ async def _verify_locally(
     snapshot_fresh: bool,
     snapshot_meta: dict[str, str] | None,
     replay_store: ReplayStore,
+    agent_kit_verifier: AgentKitVerifier | None,
     passport_verifiers: Sequence[CustomPassportVerifier] | None,
     url: str,
     method: str,
@@ -130,6 +131,7 @@ async def _verify_locally(
         headers=headers,
         url=url,
         method=method,
+        agent_kit_verifier=agent_kit_verifier,
         passport_verifiers=passport_verifiers,
     )
 
@@ -353,6 +355,7 @@ class AgentBouncer:
         max_body_bytes: int = 1024 * 1024,
         telemetry: bool = False,
         telemetry_flush_interval_ms: int = 5000,
+        agent_kit_verifier: AgentKitVerifier | None = None,
         passport_verifiers: Sequence[CustomPassportVerifier] | None = None,
         rate_limit_options: Mapping[str, Any] | None = None,
         replay_store: ReplayStore | None = None,
@@ -373,13 +376,15 @@ class AgentBouncer:
         self._public_origin = public_origin.rstrip("/") if public_origin else None
         self._max_body_bytes = max_body_bytes
         self._sync_mode = sync_mode
+        self._agent_kit_verifier = agent_kit_verifier
         self._passport_verifiers = list(passport_verifiers) if passport_verifiers else None
         self._rl_opts = dict(rate_limit_options) if rate_limit_options is not None else None
         self._replay_store = replay_store or MemoryReplayStore()
         self._rate_limit_store: RateLimitStore = (
             self._rl_opts["store"] if (self._rl_opts and "store" in self._rl_opts) else MemoryRateLimitStore()
         )
-        self._local_blocked_ips: dict[str, int] = {}
+        # ip -> (expires_at_ms, blocked_at_ms, bundle_sequence)
+        self._local_blocked_ips: dict[str, tuple[int, int, int]] = {}
         self._external_http = http_client is not None
         self._http = http_client or httpx.AsyncClient(follow_redirects=False, timeout=8.0)
         self._closed = False
@@ -432,6 +437,29 @@ class AgentBouncer:
     async def refresh_policies(self) -> None:
         await self._bundle_manager.refresh()
 
+    def resolve_client_ip(
+        self,
+        headers: Mapping[str, str],
+        *,
+        socket_ip: str | None = None,
+    ) -> str | None:
+        """Resolve caller IP giving configured trusted proxy headers precedence over local ASGI proxy socket IP."""
+        custom_hdr = (self._rl_opts or {}).get("ip_header")
+        trust_proxy = bool((self._rl_opts or {}).get("trust_proxy_headers", False))
+        if custom_hdr or trust_proxy:
+            extracted = extract_client_ip(
+                headers,
+                custom_ip_header=custom_hdr,
+                trust_standard_proxy_headers=trust_proxy,
+            )
+            if extracted:
+                return extracted
+            if custom_hdr:
+                return None
+        if socket_ip and socket_ip.strip():
+            return extract_client_ip({"x-socket-ip": socket_ip}, custom_ip_header="x-socket-ip")
+        return None
+
     def get_policy_bundle_snapshot(self) -> PolicyBundleSnapshot:
         """Return active verified policy bundle JWS and SHA-256 digest for server-side audit receipts."""
         if self._closed:
@@ -458,17 +486,23 @@ class AgentBouncer:
         q = f"?{inc.query}" if inc.query else ""
         return f"{pub.scheme}://{pub.netloc}{inc.path or '/'}{q}"
 
-    def _report_blocked_ip(self, ip: str, reason: str, auto_block_minutes: int) -> None:
+    def _report_blocked_ip(
+        self,
+        ip: str,
+        reason: str,
+        auto_block_minutes: int,
+        current_bundle_sequence: str,
+    ) -> None:
         if auto_block_minutes <= 0:
             return
         now_ms = int(time.time() * 1000)
         exp_ms = now_ms + auto_block_minutes * 60_000
         existing = self._local_blocked_ips.get(ip)
-        if existing and existing > now_ms + 10_000:
+        if existing and existing[0] > now_ms + 10_000:
             return
-        self._local_blocked_ips[ip] = exp_ms
+        self._local_blocked_ips[ip] = (exp_ms, now_ms, int(current_bundle_sequence))
         if len(self._local_blocked_ips) > 5000:
-            self._local_blocked_ips = {k: v for k, v in self._local_blocked_ips.items() if v > now_ms}
+            self._local_blocked_ips = {k: v for k, v in self._local_blocked_ips.items() if v[0] > now_ms}
         if self._sync_mode == "request":
             return
         asyncio.create_task(
@@ -566,7 +600,17 @@ class AgentBouncer:
 
         bundle = snapshot["bundle"]
         policy_mode = bundle["project"]["policyMode"]
-        fin = lambda r: self._finalize(r, policy_mode=policy_mode, method=method, url=eff_url, action=action, tool=tool, expected_tag=expected_tag)
+
+        def fin(r: VerificationResult) -> VerificationResult:
+            return self._finalize(
+                r,
+                policy_mode=policy_mode,
+                method=method,
+                url=eff_url,
+                action=action,
+                tool=tool,
+                expected_tag=expected_tag,
+            )
 
         ddos_cfg = bundle["project"].get("ddos") or {}
         ddos_enabled = True if self._rl_opts is not None else bool(ddos_cfg.get("enabled", False))
@@ -592,22 +636,29 @@ class AgentBouncer:
 
         if eff_ip:
             now_ms = int(time.time() * 1000)
-            local_exp = self._local_blocked_ips.get(eff_ip)
-            if local_exp is not None and local_exp <= now_ms:
+            local_entry = self._local_blocked_ips.get(eff_ip)
+            if local_entry is not None and local_entry[0] <= now_ms:
                 self._local_blocked_ips.pop(eff_ip, None)
-                local_exp = None
+                local_entry = None
             in_bundle = eff_ip in blocked_ips
-            in_local = local_exp is not None and local_exp > now_ms
-            if not in_bundle and in_local and snapshot["fresh"]:
+            cleared_by_newer_bundle = (
+                local_entry is not None
+                and not in_bundle
+                and self._sync_mode != "request"
+                and snapshot["fresh"]
+                and int(bundle["bundleSequence"]) > local_entry[2]
+                and parse_iso_ms(bundle["generatedAt"]) > local_entry[1] + 5000
+            )
+            if cleared_by_newer_bundle:
                 self._local_blocked_ips.pop(eff_ip, None)
-            elif in_bundle or in_local:
-                retry_sec = max(1, math.ceil((local_exp - now_ms) / 1000)) if (in_local and local_exp) else 60
+            elif in_bundle or local_entry is not None:
+                retry_sec = max(1, math.ceil((local_entry[0] - now_ms) / 1000)) if local_entry is not None else 60
                 return fin(VerificationResult(verified=False, allowed=False, reason="ip_blocked", retry_after_seconds=retry_sec, checks={"rateLimit": "blocked", "policy": "blocked"}))
 
         if ddos_enabled and eff_ip:
             pre_rl = await self._rate_limit_store.consume(f"ceil:{eff_ip}", ceil_limit, window_ms)
             if not pre_rl.allowed:
-                self._report_blocked_ip(eff_ip, "rate_limit_ceiling_exceeded", auto_block_min)
+                self._report_blocked_ip(eff_ip, "rate_limit_ceiling_exceeded", auto_block_min, bundle["bundleSequence"])
                 return fin(VerificationResult(verified=False, allowed=False, reason="rate_limit_exceeded", retry_after_seconds=pre_rl.retry_after_seconds, checks={"rateLimit": "exceeded", "policy": "blocked"}))
 
         body_bytes = body_to_bytes(body) if body is not None else b""
@@ -632,6 +683,7 @@ class AgentBouncer:
             snapshot_fresh=snapshot["fresh"],
             snapshot_meta={"bundleSha256": snapshot["bundleSha256"], "bundleKeyId": snapshot["bundleKeyId"]},
             replay_store=self._replay_store,
+            agent_kit_verifier=self._agent_kit_verifier,
             passport_verifiers=self._passport_verifiers,
             url=eff_url,
             method=method,
@@ -647,7 +699,7 @@ class AgentBouncer:
         if ddos_enabled and eff_ip and not result.verified:
             anon_rl = await self._rate_limit_store.consume(f"anon:{eff_ip}", anon_limit, window_ms)
             if not anon_rl.allowed:
-                self._report_blocked_ip(eff_ip, "unverified_rate_limit_exceeded", auto_block_min)
+                self._report_blocked_ip(eff_ip, "unverified_rate_limit_exceeded", auto_block_min, bundle["bundleSequence"])
                 result.allowed = False
                 result.reason = "rate_limit_exceeded"
                 result.retry_after_seconds = anon_rl.retry_after_seconds
@@ -671,15 +723,37 @@ class AgentBouncer:
         forward_authorization: bool,
         first_result: VerificationResult,
     ) -> VerificationResult:
+        if self._closed:
+            raise RuntimeError("agentbouncer_closed")
+
         eff_url = self._resolve_target_url(url, target_url)
-        snapshot = self._bundle_manager.get_snapshot()
+        try:
+            snapshot = self._bundle_manager.get_snapshot()
+        except Exception:
+            res = VerificationResult(verified=False, allowed=False, reason="policy_snapshot_unavailable", verified_at=now_iso_utc(), checks={"policy": "blocked"})
+            if self._telemetry:
+                self._telemetry.record(res)
+            return res
+
         bundle = snapshot["bundle"]
         lower_hdrs = {k.lower(): v for k, v in headers.items()}
-        resolved_token = (
-            user_token
-            if user_token is not None
-            else (None if not forward_authorization else _extract_bearer(lower_hdrs.get("authorization")))
-        )
+        try:
+            resolved_token = (
+                user_token
+                if user_token is not None
+                else (None if not forward_authorization else _extract_bearer(lower_hdrs.get("authorization")))
+            )
+        except ValueError:
+            return self._finalize(
+                VerificationResult(verified=False, allowed=False, reason="malformed_authorization", checks={"oauth": "invalid", "policy": "blocked"}),
+                policy_mode=bundle["project"]["policyMode"],
+                method=method,
+                url=eff_url,
+                action=action,
+                tool=tool,
+                expected_tag=expected_tag,
+            )
+
         verified_digest = (first_result.request or {}).get("contentDigest")
 
         result = await _verify_locally(
@@ -687,6 +761,7 @@ class AgentBouncer:
             snapshot_fresh=snapshot["fresh"],
             snapshot_meta={"bundleSha256": snapshot["bundleSha256"], "bundleKeyId": snapshot["bundleKeyId"]},
             replay_store=_NoOpReplayStore(),
+            agent_kit_verifier=self._agent_kit_verifier,
             passport_verifiers=self._passport_verifiers,
             url=eff_url,
             method=method,
@@ -718,25 +793,43 @@ class AgentBouncer:
         self,
         *,
         verification: VerificationResult | None = None,
+        decision_id: str | None = None,
+        provider_id: str | None = None,
+        provider_slug: str | None = None,
+        user_id: str | None = None,
         signal: Literal["positive", "negative", "abuse"] | None = None,
         rating: int | None = None,
+        action: str | None = None,
+        tool: str | None = None,
         reason: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if self._closed:
             raise RuntimeError("agentbouncer_closed")
         v = verification
-        primary_p = next((p for p in (v.passports if v else []) if p.status == "verified"), None)
+        passports = v.passports if v else []
+        primary_p = next((p for p in passports if p.status == "verified"), passports[0] if passports else None)
         payload = {
-            "decisionId": v.decision_id if v else None,
-            "providerId": (v.provider or {}).get("id") if v else None,
-            "providerSlug": ((v.provider or {}).get("slug") or (v.agent or {}).get("providerSlug")) if v else None,
-            "userId": ((v.oauth.sub if v and v.oauth else None) or (primary_p.human_id if primary_p else None)),
+            "decisionId": decision_id or (v.decision_id if v else None),
+            "providerId": provider_id or ((v.provider or {}).get("id") if v else None),
+            "providerSlug": provider_slug or (((v.provider or {}).get("slug") or (v.agent or {}).get("providerSlug")) if v else None),
+            "userId": user_id or ((v.oauth.sub if v and v.oauth else None) or (primary_p.human_id if primary_p else None)),
             "signal": signal,
             "rating": rating,
-            "action": (v.request or {}).get("action") if v else None,
-            "tool": (v.request or {}).get("tool") if v else None,
+            "action": action or ((v.request or {}).get("action") if v else None),
+            "tool": tool or ((v.request or {}).get("tool") if v else None),
             "reason": reason,
+            "passport": (
+                {
+                    "scheme": primary_p.scheme,
+                    "status": primary_p.status,
+                    "issuer": primary_p.issuer,
+                    "subject": primary_p.subject,
+                    "humanId": primary_p.human_id,
+                }
+                if primary_p
+                else None
+            ),
             "metadata": metadata,
         }
         res = await self._http.post(

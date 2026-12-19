@@ -76,10 +76,8 @@ def _parse_sf_quoted(s: str, idx: int) -> tuple[str, int] | None:
 
 def _parse_signature_input(raw_input: str | None) -> dict[str, Any] | None:
     """Parse single-entry RFC 8941 Signature-Input inner list + parameters."""
-    if not raw_input or "," in raw_input:
-        # Reject empty or multi-signature dictionaries (must be single entry matching TS SDK)
-        if not raw_input:
-            return None
+    if not raw_input:
+        return None
 
     trimmed = raw_input.strip()
     m = _LABEL_PREFIX_RE.match(trimmed)
@@ -87,7 +85,6 @@ def _parse_signature_input(raw_input: str | None) -> dict[str, Any] | None:
         return None
     sig_label = m.group(1)
 
-    # Re-scan balanced '(' ... ')' carefully in case quoted strings contain ')'
     eq_idx = trimmed.index("=")
     pos = eq_idx + 1
     while pos < len(trimmed) and trimmed[pos] in " \t":
@@ -96,7 +93,7 @@ def _parse_signature_input(raw_input: str | None) -> dict[str, Any] | None:
         return None
     pos += 1
 
-    components: list[tuple[str, str | None]] = []  # (name, optional_dict_key)
+    components: list[tuple[str, str | None]] = []
     seen_names: set[str] = set()
 
     while pos < len(trimmed):
@@ -115,7 +112,7 @@ def _parse_signature_input(raw_input: str | None) -> dict[str, Any] | None:
         dict_key: str | None = None
         if pos < len(trimmed) and trimmed[pos] == ";":
             pos += 1
-            if not trimmed.startswith("key=", pos):
+            if not trimmed.startswith("key=", pos) or comp_name != "signature-agent":
                 return None
             pos += 4
             parsed_key = _parse_sf_quoted(trimmed, pos)
@@ -130,7 +127,6 @@ def _parse_signature_input(raw_input: str | None) -> dict[str, Any] | None:
     else:
         return None
 
-    # Parse outer parameters: ;k=v
     params_ordered: list[tuple[str, str | int]] = []
     params_map: dict[str, str | int] = {}
     while pos < len(trimmed):
@@ -325,7 +321,12 @@ async def verify_http_signature(
     if isinstance(nbf_iso, str) and parse_iso_ms(nbf_iso) > now_ms:
         return _fail("key_not_yet_valid", "Signing key is not yet valid.", {"signature": "unknown", "timestamp": "valid", "policy": "blocked"})
 
-    resolved_jwk = project_key["publicJwk"] if project_key else provider_key["jwk"]  # type: ignore[index]
+    if project_key is not None:
+        resolved_jwk = project_key["publicJwk"]
+    else:
+        assert provider_key is not None
+        resolved_jwk = provider_key["jwk"]
+
     sig_bytes = _extract_signature_bytes(raw_sig, parsed_input["label"])
     if not sig_bytes:
         return _fail("bad_signature", "Signature verification failed.", {"signature": "invalid", "timestamp": "valid", "policy": "blocked"})
@@ -352,15 +353,13 @@ async def verify_http_signature(
             else:
                 if comp_name not in verify_headers:
                     raise ValueError("missing_covered_header")
-                base_lines.append(f"{sf_string(comp_name)}: {verify_headers[comp_name].strip(' \\t')}")
+                base_lines.append(f"{sf_string(comp_name)}: {verify_headers[comp_name].strip(' \t')}")
 
         base_lines.append(f'"@signature-params": {parsed_input["canonical_sig_params"]}')
         sig_base = "\n".join(base_lines).encode("utf-8")
 
         param_alg = parsed_input["alg"]
-        loaded_alg, verify_fn = load_public_jwk_verifier(resolved_jwk, expected_alg=param_alg)
-        if param_alg and param_alg != loaded_alg:
-            raise ValueError("alg_mismatch")
+        _, verify_fn = load_public_jwk_verifier(resolved_jwk, expected_alg=param_alg)
         if not verify_fn(sig_base, sig_bytes):
             raise ValueError("crypto_mismatch")
     except Exception:
