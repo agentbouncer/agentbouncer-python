@@ -61,31 +61,39 @@ app = mcp.http_app(path="/mcp", lifespan=lifespan)
 
 ### With FastAPI / Starlette
 
+If your FastAPI or Starlette app already serves MCP at `/mcp`, register
+`AgentBouncerMiddleware` before the server starts. Creating the client alone
+doesn't apply the policy to incoming requests.
+
+This example uses Uvicorn. Save it as `serve.py`, adjust the import and public
+origin for your app, and run `python serve.py` so the middleware is installed.
+
 ```python
-import json, os
-from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request
-from agentbouncer_sdk import AgentBouncer, AgentBouncerMiddleware, FilePolicySnapshotStore, get_mcp_verification
+import asyncio
+import json
+import os
 
-STATE: dict[str, AgentBouncer] = {}
+import uvicorn
+from agentbouncer_sdk import AgentBouncer, AgentBouncerMiddleware, FilePolicySnapshotStore
+from my_server import app
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    STATE["bouncer"] = await AgentBouncer.create(
+async def main():
+    async with await AgentBouncer.create(
         project_id=os.environ["AGENTBOUNCER_PROJECT_ID"],
         api_key=os.environ["AGENTBOUNCER_API_KEY"],
         trusted_bundle_public_keys=json.loads(os.environ["AGENTBOUNCER_BUNDLE_KEYS"]),
         snapshot_store=FilePolicySnapshotStore("./.cache/policy-bundle.jws"),
         public_origin="https://mcp.example.com",
         telemetry=True,
-    )
-    yield
-    await STATE["bouncer"].aclose()
+    ) as bouncer:
+        app.add_middleware(AgentBouncerMiddleware, bouncer=bouncer, mcp_paths="/mcp")
+        await uvicorn.Server(uvicorn.Config(app)).serve()
 
-app = FastAPI(lifespan=lifespan)
-
-# Or pass a lazy proxy / initialize at startup before uvicorn.run()
+if __name__ == "__main__":
+    asyncio.run(main())
 ```
+
+If your MCP route uses a different path, update `mcp_paths` to match it.
 
 ## Signing Outbound Requests (`httpx` / Python MCP Client)
 
