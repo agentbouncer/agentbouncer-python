@@ -14,11 +14,14 @@ _CORS_HEADERS = {
     "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
     "access-control-allow-headers": (
         "Content-Type, Accept, Authorization, Mcp-Session-Id, MCP-Protocol-Version, "
-        "Signature, Signature-Input, Signature-Agent, Content-Digest, Agent-Passport, "
-        "AgentKit, X-Payment, Payment-Signature"
+        "Signature, Signature-Input, Signature-Agent, UCP-Agent, Idempotency-Key, "
+        "Request-Id, API-Version, Timestamp, Content-Digest, Agent-Passport, "
+        "AgentKit, X-AgentKit, X-Payment, Payment-Signature"
     ),
     "access-control-expose-headers": (
-        "WWW-Authenticate, Accept-Signature, Mcp-Session-Id, Retry-After, X-Payment-Response, Payment-Required"
+        "WWW-Authenticate, Accept-Signature, Mcp-Session-Id, Retry-After, "
+        "Idempotent-Replayed, X-Protected-By, X-AgentBouncer-Decision-Id, "
+        "X-Payment-Response, Payment-Required"
     ),
 }
 
@@ -86,16 +89,26 @@ def create_mcp_denial_response(
     request_url: str,
     resource_metadata_url: str | None = None,
     json_rpc_id: str | int | None = None,
+    powered_by_header: bool = True,
 ) -> McpResponsePayload:
     if verification.reason == "policy_snapshot_unavailable":
+        hdrs_503 = {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "private, no-store",
+            "retry-after": "5",
+        }
+        data_503: dict[str, Any] = {"reason": verification.reason}
+        if powered_by_header:
+            hdrs_503["x-protected-by"] = "AgentBouncer"
+            data_503["protectedBy"] = "https://agentbouncer.io"
         return McpResponsePayload(
             status=503,
-            headers={"content-type": "application/json; charset=utf-8", "cache-control": "no-store", "retry-after": "5"},
+            headers=hdrs_503,
             body=json.dumps(
                 {
                     "jsonrpc": "2.0",
                     "id": json_rpc_id,
-                    "error": {"code": -32053, "message": "AgentBouncer policy unavailable", "data": {"reason": verification.reason}},
+                    "error": {"code": -32053, "message": "AgentBouncer policy unavailable", "data": data_503},
                 }
             ).encode("utf-8"),
         )
@@ -105,7 +118,11 @@ def create_mcp_denial_response(
     scope_denied = (not is_rl) and is_oauth_scope_denied(verification)
     status = 429 if is_rl else (403 if scope_denied else (401 if oauth_needed else 403))
 
-    headers = {"content-type": "application/json; charset=utf-8", "cache-control": "no-store"}
+    headers = {"content-type": "application/json; charset=utf-8", "cache-control": "private, no-store"}
+    if powered_by_header:
+        headers["x-protected-by"] = "AgentBouncer"
+        if verification.decision_id:
+            headers["x-agentbouncer-decision-id"] = verification.decision_id
     if is_rl:
         headers["retry-after"] = str(verification.retry_after_seconds or 60)
 
@@ -124,10 +141,15 @@ def create_mcp_denial_response(
             or verification.reason in ("agent_identity_required", "unknown_keyid", "signature_agent_mismatch", "passport_required")
         )
     ):
-        headers["accept-signature"] = 'sig1=("@authority" "signature-agent");tag="web-bot-auth"'
+        headers["accept-signature"] = (
+            'sig1=("@authority" "signature-agent");tag="web-bot-auth", '
+            'sig-ucp=("@method" "@path" "@authority" "content-digest");tag="ucp-rest-request"'
+        )
 
     scopes = get_required_oauth_scopes(verification)
     data: dict[str, Any] = {"reason": verification.reason or "access_denied", "decisionId": verification.decision_id}
+    if powered_by_header:
+        data["protectedBy"] = "https://agentbouncer.io"
     if scopes:
         data["requiredScopes"] = scopes
 
@@ -159,6 +181,7 @@ async def verify_mcp_request(
     client_ip: str | None = None,
     user_token: str | None = None,
     forward_authorization: bool = True,
+    powered_by_header: bool = True,
 ) -> McpGuardResult:
     http_method = method.upper()
     eff_url = target_url or url
@@ -188,7 +211,12 @@ async def verify_mcp_request(
                 False,
                 [syn_op],
                 ver,
-                create_mcp_denial_response(verification=ver, request_url=eff_url, resource_metadata_url=resource_metadata_url),
+                create_mcp_denial_response(
+                    verification=ver,
+                    request_url=eff_url,
+                    resource_metadata_url=resource_metadata_url,
+                    powered_by_header=powered_by_header,
+                ),
             )
         return McpGuardResult(True, [syn_op], ver, None)
 
@@ -288,7 +316,11 @@ async def verify_mcp_request(
             operations,
             last_ver,
             create_mcp_denial_response(
-                verification=last_ver, request_url=eff_url, resource_metadata_url=resource_metadata_url, json_rpc_id=first_op.json_rpc_id
+                verification=last_ver,
+                request_url=eff_url,
+                resource_metadata_url=resource_metadata_url,
+                json_rpc_id=first_op.json_rpc_id,
+                powered_by_header=powered_by_header,
             ),
         )
 
@@ -312,7 +344,11 @@ async def verify_mcp_request(
                 operations,
                 op_check,
                 create_mcp_denial_response(
-                    verification=op_check, request_url=eff_url, resource_metadata_url=resource_metadata_url, json_rpc_id=op.json_rpc_id
+                    verification=op_check,
+                    request_url=eff_url,
+                    resource_metadata_url=resource_metadata_url,
+                    json_rpc_id=op.json_rpc_id,
+                    powered_by_header=powered_by_header,
                 ),
             )
         last_ver = op_check
@@ -321,7 +357,6 @@ async def verify_mcp_request(
 
 
 def get_mcp_verification(request_or_scope: Any) -> VerificationResult | None:
-    """Retrieve the VerificationResult attached by AgentBouncerMiddleware on FastAPI/Starlette requests."""
     scope = getattr(request_or_scope, "scope", request_or_scope)
     if isinstance(scope, Mapping):
         state = scope.get("state")
@@ -346,6 +381,7 @@ class AgentBouncerMiddleware:
         max_body_bytes: int = 1024 * 1024,
         allow_batch: bool = True,
         handle_cors: bool = True,
+        powered_by_header: bool = True,
     ) -> None:
         self.app = app
         self.bouncer = bouncer
@@ -354,6 +390,7 @@ class AgentBouncerMiddleware:
         self._max_body_bytes = max_body_bytes
         self._allow_batch = allow_batch
         self._handle_cors = handle_cors
+        self._powered_by = powered_by_header
 
     def _matches_path(self, path: str) -> bool:
         if "*" in self._paths:
@@ -406,7 +443,9 @@ class AgentBouncerMiddleware:
                     err_body = json.dumps(
                         {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Request payload too large"}}
                     ).encode("utf-8")
-                    hdrs = {"content-type": "application/json; charset=utf-8", **(_CORS_HEADERS if self._handle_cors else {})}
+                    hdrs = {"content-type": "application/json; charset=utf-8", "cache-control": "private, no-store", **(_CORS_HEADERS if self._handle_cors else {})}
+                    if self._powered_by:
+                        hdrs["x-protected-by"] = "AgentBouncer"
                     await self._send_raw(send, 413, hdrs, err_body)
                     return
                 chunks.append(chunk)
@@ -424,10 +463,14 @@ class AgentBouncerMiddleware:
             max_body_bytes=self._max_body_bytes,
             allow_batch=self._allow_batch,
             client_ip=resolved_ip,
+            powered_by_header=self._powered_by,
         )
 
         if not guard.allowed and guard.denial_response is not None:
             out_hdrs = dict(guard.denial_response.headers)
+            out_hdrs.setdefault("cache-control", "private, no-store")
+            if self._powered_by:
+                out_hdrs.setdefault("x-protected-by", "AgentBouncer")
             if self._handle_cors:
                 for ck, cv in _CORS_HEADERS.items():
                     out_hdrs.setdefault(ck, cv)
@@ -448,21 +491,27 @@ class AgentBouncerMiddleware:
                 return {"type": "http.request", "body": raw_body, "more_body": False}
             return await receive()
 
-        if not self._handle_cors:
-            await self.app(scope, _replay_receive, send)
-            return
+        decision_id = guard.verification.decision_id
 
-        async def _cors_send(message: MutableMapping[str, Any]) -> None:
+        async def _enriched_send(message: MutableMapping[str, Any]) -> None:
             if message["type"] == "http.response.start":
                 raw_hdrs = list(message.get("headers") or [])
                 present = {k.decode("latin-1").lower() for k, _ in raw_hdrs}
-                for ck, cv in _CORS_HEADERS.items():
-                    if ck.lower() not in present:
-                        raw_hdrs.append((ck.encode("latin-1"), cv.encode("latin-1")))
+                if "cache-control" not in present:
+                    raw_hdrs.append((b"cache-control", b"private, no-store"))
+                if self._powered_by:
+                    if "x-protected-by" not in present:
+                        raw_hdrs.append((b"x-protected-by", b"AgentBouncer"))
+                    if decision_id and "x-agentbouncer-decision-id" not in present:
+                        raw_hdrs.append((b"x-agentbouncer-decision-id", decision_id.encode("latin-1")))
+                if self._handle_cors:
+                    for ck, cv in _CORS_HEADERS.items():
+                        if ck.lower() not in present:
+                            raw_hdrs.append((ck.encode("latin-1"), cv.encode("latin-1")))
                 message = {**message, "headers": raw_hdrs}
             await send(message)
 
-        await self.app(scope, _replay_receive, _cors_send)
+        await self.app(scope, _replay_receive, _enriched_send)
 
     @staticmethod
     async def _send_raw(send: Callable[..., Any], status: int, headers: Mapping[str, str], body: bytes) -> None:

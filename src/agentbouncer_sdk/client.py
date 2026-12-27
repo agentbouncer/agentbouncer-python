@@ -16,7 +16,13 @@ from .digest import DigestBody, body_to_bytes, verify_raw_content_digest_header
 from .errors import AgentBouncerDeniedError
 from .http_signature import verify_http_signature
 from .jwk_crypto import now_iso_utc, parse_iso_ms
-from .oauth_and_passports import AgentKitVerifier, resolve_request_passports, verify_local_oauth_token
+from .oauth_and_passports import (
+    AgentKitVerifier,
+    create_acp_passport_verifier,
+    create_constant_time_token_matcher,
+    resolve_request_passports,
+    verify_local_oauth_token,
+)
 from .policy import evaluate_policy
 from .stores import (
     MemoryPolicySnapshotStore,
@@ -28,15 +34,41 @@ from .stores import (
     extract_client_ip,
 )
 from .telemetry import TelemetryBuffer
-from .types import CustomPassportVerifier, PolicyBundleSnapshot, VerificationResult
+from .types import AccessDecision, CustomPassportVerifier, PolicyBundleSnapshot, VerificationResult
+from .ucp_resolver import UcpProfileResolver
 
-SDK_VERSION = "1.1.2"
-_SENSITIVE_HEADERS = frozenset({"authorization", "cookie", "set-cookie", "proxy-authorization", "x-api-key", "x-auth-token"})
+SDK_VERSION = "1.2.0"
+_COOKIE_ONLY_HEADERS = frozenset({"cookie", "set-cookie"})
 _BEARER_STRICT_RE = re.compile(r"^Bearer[ \t]+([^\s]+)$", re.IGNORECASE)
 _TIER2_SCHEMES = frozenset(
-    {"org_verified", "human_verified", "world_agentkit", "a2a_signed_card", "agentbouncer_passport", "enterprise_oidc", "spiffe", "mtls_client_cert", "skyfire_kya"}
+    {
+        "org_verified",
+        "human_verified",
+        "world_agentkit",
+        "world_agent_pass",
+        "a2a_signed_card",
+        "agentbouncer_passport",
+        "enterprise_oidc",
+        "spiffe",
+        "mtls_client_cert",
+        "skyfire_kya",
+        "ucp",
+        "google_ucp",
+        "acp",
+    }
 )
-_STANDALONE_SCHEMES = frozenset({"agentbouncer_passport", "world_agentkit", "spiffe", "mtls_client_cert", "enterprise_oidc", "skyfire_kya"})
+_STANDALONE_SCHEMES = frozenset(
+    {
+        "agentbouncer_passport",
+        "world_agentkit",
+        "world_agent_pass",
+        "spiffe",
+        "mtls_client_cert",
+        "enterprise_oidc",
+        "skyfire_kya",
+        "acp",
+    }
+)
 
 
 def is_oauth_required(verification: VerificationResult) -> bool:
@@ -66,8 +98,9 @@ def _extract_bearer(raw_auth: str | None) -> str | None:
     return m.group(1)
 
 
-def _collect_safe_headers(headers: Mapping[str, str]) -> dict[str, str]:
-    return {k: v for k, v in headers.items() if k.lower() not in _SENSITIVE_HEADERS}
+def _collect_in_memory_sig_headers(headers: Mapping[str, str]) -> dict[str, str]:
+    """Preserve Authorization/X-API-Key for in-memory RFC 9421 verification (required by Google UCP sig-ucp)."""
+    return {k: v for k, v in headers.items() if k.lower() not in _COOKIE_ONLY_HEADERS}
 
 
 class _NoOpReplayStore:
@@ -83,6 +116,7 @@ async def _verify_locally(
     replay_store: ReplayStore,
     agent_kit_verifier: AgentKitVerifier | None,
     passport_verifiers: Sequence[CustomPassportVerifier] | None,
+    ucp_resolver: UcpProfileResolver | None,
     url: str,
     method: str,
     headers: Mapping[str, str],
@@ -103,6 +137,7 @@ async def _verify_locally(
             body_digest=body_digest,
             expected_tag=expected_tag,
             replay_store=replay_store,
+            ucp_resolver=ucp_resolver,
         )
     except Exception:
         signature = {"status": "unavailable", "reason": "signature_verification_unavailable"}
@@ -126,6 +161,8 @@ async def _verify_locally(
         bundle=bundle,
         provider=provider,
         signature_agent=signature.get("signatureAgent") if sig_valid else None,
+        signature_protocol=signature.get("protocol") if sig_valid else None,
+        ucp_profile_url=signature.get("ucpProfileUrl") if sig_valid else None,
         signer_jwk=signer_jwk,
         oauth=oauth,
         headers=headers,
@@ -142,7 +179,11 @@ async def _verify_locally(
     has_tier2 = (
         any(
             p.scheme in _TIER2_SCHEMES
-            and (p.source in ("bundle", "oauth") or p.scheme in ("mtls_client_cert", "spiffe") or (p.claims or {}).get("popBound") is True)
+            and (
+                p.source in ("bundle", "oauth")
+                or p.scheme in ("mtls_client_cert", "spiffe", "acp")
+                or (p.claims or {}).get("popBound") is True
+            )
             for p in verified_passports
         )
         if provider
@@ -158,11 +199,13 @@ async def _verify_locally(
         ),
         None,
     )
+    has_verified_acp_token = any(p.scheme == "acp" and p.assertion_type == "ACP_MERCHANT_TOKEN" for p in verified_passports)
     max_p_score = max((p.score if p.score is not None else 75 for p in verified_passports), default=0)
+
     eff_tier = (
         ("TIER_2" if provider["tier"] == "TIER_3" and has_tier2 else provider["tier"])
         if provider
-        else ("TIER_2" if has_tier2 else "TIER_3")
+        else ("TIER_1" if has_verified_acp_token else ("TIER_2" if has_tier2 else "TIER_3"))
     )
     eff_trust = max(provider["trustScore"], max(75, max_p_score) if has_tier2 else 0) if provider else max_p_score
     eff_sig_status = "valid" if (signature["status"] == "absent" and standalone is not None) else signature["status"]
@@ -176,8 +219,6 @@ async def _verify_locally(
             else None
         )
     )
-
-    from .types import AccessDecision
 
     decision = (
         AccessDecision(outcome="deny", reason=f"invalid_passport_{invalid_passport.scheme}")
@@ -249,6 +290,12 @@ async def _verify_locally(
         else None
     )
 
+    detected_protocol = (
+        signature.get("protocol")
+        if sig_valid
+        else ("acp" if "acp" in verified_schemes else ("oauth" if oauth.authenticated else None))
+    )
+
     return VerificationResult(
         decision_id=str(uuid.uuid4()),
         verified_at=now_iso_utc(),
@@ -313,6 +360,7 @@ async def _verify_locally(
         request={
             "method": method.upper(),
             "path": urlsplit(url).path or "/",
+            "protocol": detected_protocol,
             "action": action,
             "tool": tool,
             "expectedTag": expected_tag,
@@ -336,7 +384,7 @@ async def _verify_locally(
 
 
 class AgentBouncer:
-    """In-process AgentBouncer policy, RFC 9421, OAuth 2.1, and DDoS verifier for Python servers."""
+    """In-process AgentBouncer policy, RFC 9421, Google UCP, OpenAI/Stripe ACP, OAuth 2.1, and DDoS verifier."""
 
     def __init__(
         self,
@@ -357,6 +405,8 @@ class AgentBouncer:
         telemetry_flush_interval_ms: int = 5000,
         agent_kit_verifier: AgentKitVerifier | None = None,
         passport_verifiers: Sequence[CustomPassportVerifier] | None = None,
+        ucp_options: Mapping[str, Any] | None = None,
+        acp_options: Mapping[str, Any] | None = None,
         rate_limit_options: Mapping[str, Any] | None = None,
         replay_store: ReplayStore | None = None,
         http_client: httpx.AsyncClient | None = None,
@@ -377,17 +427,38 @@ class AgentBouncer:
         self._max_body_bytes = max_body_bytes
         self._sync_mode = sync_mode
         self._agent_kit_verifier = agent_kit_verifier
-        self._passport_verifiers = list(passport_verifiers) if passport_verifiers else None
         self._rl_opts = dict(rate_limit_options) if rate_limit_options is not None else None
         self._replay_store = replay_store or MemoryReplayStore()
         self._rate_limit_store: RateLimitStore = (
             self._rl_opts["store"] if (self._rl_opts and "store" in self._rl_opts) else MemoryRateLimitStore()
         )
-        # ip -> (expires_at_ms, blocked_at_ms, bundle_sequence)
         self._local_blocked_ips: dict[str, tuple[int, int, int]] = {}
         self._external_http = http_client is not None
         self._http = http_client or httpx.AsyncClient(follow_redirects=False, timeout=8.0)
         self._closed = False
+
+        self._ucp_resolver = UcpProfileResolver(http_client=self._http, ucp_options=ucp_options)
+
+        acp_cfg = dict(acp_options) if acp_options else {}
+        self._acp_enabled = bool(acp_cfg.get("enabled", True))
+        raw_acp_tokens = acp_cfg.get("bearer_tokens") or acp_cfg.get("bearerTokens") or []
+        self._acp_tokens = list(raw_acp_tokens) if isinstance(raw_acp_tokens, Sequence) and not isinstance(raw_acp_tokens, str) else []
+        self._acp_token_matcher = create_constant_time_token_matcher(self._acp_tokens)
+
+        built_in_verifiers: list[CustomPassportVerifier] = []
+        if self._acp_enabled:
+            built_in_verifiers.append(
+                create_acp_passport_verifier(
+                    enabled=True,
+                    bearer_tokens=self._acp_tokens,
+                    supported_api_versions=acp_cfg.get("supported_api_versions") or acp_cfg.get("supportedApiVersions"),
+                    require_api_version_header=bool(acp_cfg.get("require_api_version_header", acp_cfg.get("requireApiVersionHeader", True))),
+                )
+            )
+        self._passport_verifiers: list[CustomPassportVerifier] = [
+            *built_in_verifiers,
+            *(list(passport_verifiers) if passport_verifiers else []),
+        ]
 
         self._bundle_manager = PolicyBundleManager(
             api_key=self._api_key,
@@ -437,13 +508,22 @@ class AgentBouncer:
     async def refresh_policies(self) -> None:
         await self._bundle_manager.refresh()
 
+    def _resolve_oauth_user_token(self, raw_bearer: str | None, lower_hdrs: Mapping[str, str]) -> str | None:
+        if not raw_bearer:
+            return None
+        if self._acp_enabled:
+            if self._acp_token_matcher(raw_bearer):
+                return None
+            if "api-version" in lower_hdrs and self._acp_tokens and raw_bearer.count(".") != 2:
+                return None
+        return raw_bearer
+
     def resolve_client_ip(
         self,
         headers: Mapping[str, str],
         *,
         socket_ip: str | None = None,
     ) -> str | None:
-        """Resolve caller IP giving configured trusted proxy headers precedence over local ASGI proxy socket IP."""
         custom_hdr = (self._rl_opts or {}).get("ip_header")
         trust_proxy = bool((self._rl_opts or {}).get("trust_proxy_headers", False))
         if custom_hdr or trust_proxy:
@@ -461,7 +541,6 @@ class AgentBouncer:
         return None
 
     def get_policy_bundle_snapshot(self) -> PolicyBundleSnapshot:
-        """Return active verified policy bundle JWS and SHA-256 digest for server-side audit receipts."""
         if self._closed:
             raise RuntimeError("agentbouncer_closed")
         snap = self._bundle_manager.get_snapshot()
@@ -655,7 +734,9 @@ class AgentBouncer:
                 retry_sec = max(1, math.ceil((local_entry[0] - now_ms) / 1000)) if local_entry is not None else 60
                 return fin(VerificationResult(verified=False, allowed=False, reason="ip_blocked", retry_after_seconds=retry_sec, checks={"rateLimit": "blocked", "policy": "blocked"}))
 
-        if ddos_enabled and eff_ip:
+        has_candidate_sig = "signature" in lower_hdrs and "signature-input" in lower_hdrs
+
+        if ddos_enabled and eff_ip and not has_candidate_sig:
             pre_rl = await self._rate_limit_store.consume(f"ceil:{eff_ip}", ceil_limit, window_ms)
             if not pre_rl.allowed:
                 self._report_blocked_ip(eff_ip, "rate_limit_ceiling_exceeded", auto_block_min, bundle["bundleSequence"])
@@ -670,11 +751,12 @@ class AgentBouncer:
             return fin(VerificationResult(verified=False, allowed=False, reason="content_digest_mismatch", checks={"contentDigest": "invalid", "policy": "blocked"}))
 
         try:
-            resolved_token = (
+            extracted_tok = (
                 user_token
                 if user_token is not None
                 else (None if not forward_authorization else _extract_bearer(lower_hdrs.get("authorization")))
             )
+            resolved_token = self._resolve_oauth_user_token(extracted_tok, lower_hdrs)
         except ValueError:
             return fin(VerificationResult(verified=False, allowed=False, reason="malformed_authorization", checks={"oauth": "invalid", "policy": "blocked"}))
 
@@ -685,9 +767,10 @@ class AgentBouncer:
             replay_store=self._replay_store,
             agent_kit_verifier=self._agent_kit_verifier,
             passport_verifiers=self._passport_verifiers,
+            ucp_resolver=self._ucp_resolver,
             url=eff_url,
             method=method,
-            headers=_collect_safe_headers(hdrs),
+            headers=_collect_in_memory_sig_headers(hdrs),
             body_present=(body is not None and len(body_bytes) > 0),
             body_digest=dig_norm if dig_valid is True else None,
             action=action,
@@ -695,6 +778,18 @@ class AgentBouncer:
             expected_tag=expected_tag,
             user_token=resolved_token,
         )
+
+        is_tier1_green_corridor = result.verified and (result.provider or {}).get("tier") == "TIER_1"
+
+        if ddos_enabled and eff_ip and has_candidate_sig and not is_tier1_green_corridor:
+            def_rl = await self._rate_limit_store.consume(f"ceil:{eff_ip}", ceil_limit, window_ms)
+            if not def_rl.allowed:
+                self._report_blocked_ip(eff_ip, "rate_limit_ceiling_exceeded", auto_block_min, bundle["bundleSequence"])
+                result.allowed = False
+                result.reason = "rate_limit_exceeded"
+                result.retry_after_seconds = def_rl.retry_after_seconds
+                result.checks = {**result.checks, "rateLimit": "exceeded", "policy": "blocked"}
+                return fin(result)
 
         if ddos_enabled and eff_ip and not result.verified:
             anon_rl = await self._rate_limit_store.consume(f"anon:{eff_ip}", anon_limit, window_ms)
@@ -738,11 +833,12 @@ class AgentBouncer:
         bundle = snapshot["bundle"]
         lower_hdrs = {k.lower(): v for k, v in headers.items()}
         try:
-            resolved_token = (
+            extracted_tok = (
                 user_token
                 if user_token is not None
                 else (None if not forward_authorization else _extract_bearer(lower_hdrs.get("authorization")))
             )
+            resolved_token = self._resolve_oauth_user_token(extracted_tok, lower_hdrs)
         except ValueError:
             return self._finalize(
                 VerificationResult(verified=False, allowed=False, reason="malformed_authorization", checks={"oauth": "invalid", "policy": "blocked"}),
@@ -763,9 +859,10 @@ class AgentBouncer:
             replay_store=_NoOpReplayStore(),
             agent_kit_verifier=self._agent_kit_verifier,
             passport_verifiers=self._passport_verifiers,
+            ucp_resolver=self._ucp_resolver,
             url=eff_url,
             method=method,
-            headers=_collect_safe_headers(headers),
+            headers=_collect_in_memory_sig_headers(headers),
             body_present=body_present,
             body_digest=verified_digest,
             action=action,

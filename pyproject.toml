@@ -5,8 +5,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agentbouncer-sdk"
-version = "1.1.2"
-description = "Official Python SDK for protecting FastMCP/FastAPI MCP servers and signing AI agent requests (RFC 9421, OAuth 2.1, Agent Passports)"
+version = "1.2.0"
+description = "Official Python SDK for protecting FastMCP/FastAPI MCP servers, Google UCP, OpenAI/Stripe ACP commerce, and signing AI agent requests"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
@@ -20,6 +20,10 @@ keywords = [
   "fastapi",
   "oauth",
   "ai-agent",
+  "google-ucp",
+  "universal-commerce-protocol",
+  "acp",
+  "agentic-commerce",
   "http-message-signatures",
   "web-bot-auth",
   "rfc9421",

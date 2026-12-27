@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from .integrations import AgentBouncerHttpxAuth, AgentBouncerRequestsAuth
 
 _BEARER_RE = re.compile(r"^Bearer\s+(.+)$", re.IGNORECASE)
+_SUPPORTED_SIGNER_TAGS = frozenset({"web-bot-auth", "ucp-rest-request"})
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,13 @@ def _normalize_signature_agent(value: str) -> str:
     if not cleaned:
         raise AgentBouncerError("Signature-Agent is required.", code="missing_signature_agent")
     return sf_string(cleaned)
+
+
+def _normalize_ucp_profile_header(value: str) -> str:
+    trimmed = value.strip().strip('"')
+    if trimmed.lower().startswith("profile="):
+        return trimmed
+    return f"profile={sf_string(trimmed)}"
 
 
 def _normalize_bearer_token(value: str) -> str:
@@ -103,7 +111,7 @@ def derive_rfc9421_components(url: str, method: str) -> dict[str, str]:
 
 
 class AgentBouncerSigner:
-    """Signs outbound AI agent HTTP and MCP requests using RFC 9421 (web-bot-auth)."""
+    """Signs outbound AI agent HTTP, MCP, and UCP requests using RFC 9421."""
 
     def __init__(
         self,
@@ -112,6 +120,7 @@ class AgentBouncerSigner:
         signature_agent: str,
         key_id: str | None = None,
         tag: str = "web-bot-auth",
+        label: str | None = None,
         expires_in_ms: int = 60_000,
     ) -> None:
         resolved_kid = (
@@ -125,8 +134,11 @@ class AgentBouncerSigner:
             raise AgentBouncerError("Signature-Agent is required.", code="missing_signature_agent")
 
         resolved_tag = tag.strip() if tag else "web-bot-auth"
-        if resolved_tag != "web-bot-auth":
-            raise AgentBouncerError("This SDK supports only the web-bot-auth tag.", code="unsupported_signature_tag")
+        if resolved_tag not in _SUPPORTED_SIGNER_TAGS:
+            raise AgentBouncerError(
+                "This SDK supports only the web-bot-auth tag (or ucp-rest-request for UCP).",
+                code="unsupported_signature_tag",
+            )
 
         if isinstance(expires_in_ms, bool) or not isinstance(expires_in_ms, int) or not (1_000 <= expires_in_ms <= 300_000):
             raise AgentBouncerError("expires_in_ms must be an integer between 1000 and 300000.", code="invalid_signature_window")
@@ -140,8 +152,10 @@ class AgentBouncerSigner:
 
         self._key_id = resolved_kid.strip()
         sf_string(self._key_id)
+        self._raw_agent_input = signature_agent.strip()
         self._signature_agent = _normalize_signature_agent(signature_agent)
         self._tag = resolved_tag
+        self._label = (label or "").strip() or ("sig-ucp" if resolved_tag == "ucp-rest-request" else "sig1")
         self._expires_in_ms = expires_in_ms
 
     def sign(
@@ -186,7 +200,12 @@ class AgentBouncerSigner:
             out_headers[display_name] = clean_v
             lower_headers[lk] = clean_v
 
-        _set_header("Signature-Agent", self._signature_agent)
+        is_ucp = self._tag == "ucp-rest-request"
+        if is_ucp:
+            if "ucp-agent" not in lower_headers:
+                _set_header("UCP-Agent", _normalize_ucp_profile_header(self._raw_agent_input))
+        else:
+            _set_header("Signature-Agent", self._signature_agent)
 
         if access_token:
             _set_header("Authorization", f"Bearer {_normalize_bearer_token(access_token)}")
@@ -195,14 +214,23 @@ class AgentBouncerSigner:
             default_ct = "text/plain;charset=UTF-8" if isinstance(body, str) else "application/octet-stream"
             _set_header("Content-Type", default_ct)
 
-        covered = ["@authority", "signature-agent", "@method", "@path", "@query"]
+        covered = (
+            ["@method", "@path", "@authority", *(["@query"] if urlsplit(url).query else [])]
+            if is_ucp
+            else ["@authority", "signature-agent", "@method", "@path", "@query"]
+        )
         if "content-type" in lower_headers:
             covered.append("content-type")
+        if is_ucp and "authorization" in lower_headers:
+            covered.append("authorization")
 
         method_requires_digest = upper_method in ("POST", "PUT", "PATCH")
         if body_bytes is not None or method_requires_digest or "content-digest" in lower_headers:
             _set_header("Content-Digest", create_content_digest(body_bytes if body_bytes is not None else b""))
             covered.append("content-digest")
+
+        if is_ucp and "idempotency-key" in lower_headers:
+            covered.append("idempotency-key")
 
         derived = derive_rfc9421_components(url, upper_method)
         now_ms = int(time.time() * 1000)
@@ -230,8 +258,8 @@ class AgentBouncerSigner:
         raw_sig = self._sign_fn("\n".join(base_lines).encode("utf-8"))
         encoded_sig = base64.b64encode(raw_sig).decode("ascii")
 
-        _set_header("Signature-Input", f"sig1={sig_params}")
-        _set_header("Signature", f"sig1=:{encoded_sig}:")
+        _set_header("Signature-Input", f"{self._label}={sig_params}")
+        _set_header("Signature", f"{self._label}=:{encoded_sig}:")
 
         return SignedRequest(url=url, method=upper_method, headers=out_headers, body=body_bytes)
 
@@ -267,6 +295,7 @@ def create_agent_bouncer_signer(
     signature_agent: str,
     key_id: str | None = None,
     tag: str = "web-bot-auth",
+    label: str | None = None,
     expires_in_ms: int = 60_000,
 ) -> AgentBouncerSigner:
     return AgentBouncerSigner(
@@ -274,5 +303,6 @@ def create_agent_bouncer_signer(
         signature_agent=signature_agent,
         key_id=key_id,
         tag=tag,
+        label=label,
         expires_in_ms=expires_in_ms,
     )

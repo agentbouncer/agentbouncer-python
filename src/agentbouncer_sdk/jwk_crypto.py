@@ -71,8 +71,30 @@ def generate_ed25519_jwk_pair(kid: str | None = None) -> tuple[dict[str, str], d
     d = b64url_encode(priv.private_bytes_raw())
     x = b64url_encode(priv.public_key().public_bytes_raw())
 
-    public_jwk: dict[str, str] = {"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "x": x}
+    public_jwk: dict[str, str] = {"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig", "x": x}
     public_jwk["kid"] = kid or compute_jwk_thumbprint(public_jwk)
+    private_jwk = {**public_jwk, "d": d}
+    return private_jwk, public_jwk
+
+
+def generate_es256_jwk_pair(kid: str | None = None) -> tuple[dict[str, str], dict[str, str]]:
+    """Generate a fresh (private_jwk, public_jwk) ECDSA P-256 (ES256) keypair for Google UCP."""
+    priv = ec.generate_private_key(ec.SECP256R1())
+    nums = priv.private_numbers()
+    pub_nums = nums.public_numbers
+    x = b64url_encode(pub_nums.x.to_bytes(32, "big"))
+    y = b64url_encode(pub_nums.y.to_bytes(32, "big"))
+    d = b64url_encode(nums.private_value.to_bytes(32, "big"))
+
+    public_jwk: dict[str, str] = {
+        "kty": "EC",
+        "crv": "P-256",
+        "alg": "ES256",
+        "use": "sig",
+        "x": x,
+        "y": y,
+    }
+    public_jwk["kid"] = kid or f"agentbouncer-ucp-{compute_jwk_thumbprint(public_jwk)[:16]}"
     private_jwk = {**public_jwk, "d": d}
     return private_jwk, public_jwk
 
@@ -83,7 +105,7 @@ def load_private_jwk_signer(jwk: Mapping[str, Any]) -> tuple[str, Callable[[byte
     alg = jwk.get("alg")
 
     if kty == "OKP" and jwk.get("crv") == "Ed25519":
-        if alg not in (None, "EdDSA", "Ed25519"):
+        if alg not in (None, "EdDSA", "Ed25519", "ed25519"):
             raise AgentBouncerError(f"Unsupported Ed25519 JWK alg: {alg}", code="unsupported_jwk_algorithm")
         raw_d = jwk.get("d")
         if not isinstance(raw_d, str) or not raw_d:
@@ -105,14 +127,21 @@ def load_private_jwk_signer(jwk: Mapping[str, Any]) -> tuple[str, Callable[[byte
         dq = b64url_to_int(jwk["dq"]) if isinstance(jwk.get("dq"), str) else rsa.rsa_crt_dmq1(d, q)
         qi = b64url_to_int(jwk["qi"]) if isinstance(jwk.get("qi"), str) else rsa.rsa_crt_iqmp(p, q)
         rsa_priv = rsa.RSAPrivateNumbers(p, q, d, dp, dq, qi, rsa.RSAPublicNumbers(e, n)).private_key()
-        if alg in (None, "PS512"):
+        if alg in (None, "PS512", "rsa-pss-sha512"):
             return (
                 "rsa-pss-sha512",
                 lambda data: rsa_priv.sign(
                     data, padding.PSS(mgf=padding.MGF1(hashes.SHA512()), salt_length=64), hashes.SHA512()
                 ),
             )
-        if alg == "RS256":
+        if alg in ("PS256", "rsa-pss-sha256"):
+            return (
+                "rsa-pss-sha256",
+                lambda data: rsa_priv.sign(
+                    data, padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32), hashes.SHA256()
+                ),
+            )
+        if alg in ("RS256", "rsa-v1_5-sha256"):
             return ("rsa-v1_5-sha256", lambda data: rsa_priv.sign(data, padding.PKCS1v15(), hashes.SHA256()))
         raise AgentBouncerError(f"Unsupported RSA JWK alg: {alg}", code="unsupported_jwk_algorithm")
 
@@ -121,11 +150,11 @@ def load_private_jwk_signer(jwk: Mapping[str, Any]) -> tuple[str, Callable[[byte
         for field in ("d", "x", "y"):
             if not isinstance(jwk.get(field), str) or not jwk[field]:
                 raise AgentBouncerError(f"Private EC JWK must include '{field}'.", code="invalid_private_jwk")
-        if crv == "P-256" and alg in (None, "ES256"):
+        if crv == "P-256" and alg in (None, "ES256", "ecdsa-p256-sha256"):
             curve: ec.EllipticCurve = ec.SECP256R1()
             hash_alg: hashes.HashAlgorithm = hashes.SHA256()
             coord_size, sig_alg = 32, "ecdsa-p256-sha256"
-        elif crv == "P-384" and alg in (None, "ES384"):
+        elif crv == "P-384" and alg in (None, "ES384", "ecdsa-p384-sha384"):
             curve, hash_alg, coord_size, sig_alg = ec.SECP384R1(), hashes.SHA384(), 48, "ecdsa-p384-sha384"
         else:
             raise AgentBouncerError(f"Unsupported EC JWK curve/alg: {crv}/{alg}", code="unsupported_jwk_algorithm")
@@ -147,12 +176,6 @@ def load_public_jwk_verifier(
     jwk: Mapping[str, Any],
     expected_alg: str | None = None,
 ) -> tuple[str, Callable[[bytes, bytes], bool]]:
-    """
-    Return (canonical_alg, verify_fn(data, sig) -> bool) from a public JWK.
-    Supports both JWS alg names (EdDSA, ES256..512, RS256..512, PS256..512)
-    and RFC 9421 alg names (ed25519, ecdsa-p256-sha256, ecdsa-p384-sha384, rsa-pss-sha512, rsa-v1_5-sha256).
-    Enforces strict compatibility when both JWK 'alg' and 'expected_alg' are specified.
-    """
     kty = jwk.get("kty")
     jwk_alg = jwk.get("alg") if isinstance(jwk.get("alg"), str) else None
 
@@ -270,7 +293,6 @@ def verify_compact_jws_with_jwks(
     jwks_keys: Sequence[Mapping[str, Any]],
     allowed_algorithms: Sequence[str],
 ) -> tuple[dict[str, Any], bytes]:
-    """Verify a JWS compact token against a JWK Set and strict algorithm allowlist."""
     parts = token.split(".")
     if len(parts) != 3 or not parts[0] or not parts[1] or not parts[2]:
         raise ValueError("malformed_jws")

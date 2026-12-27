@@ -32,6 +32,9 @@ class OAuthResult:
     scopes: list[str] = field(default_factory=list)
     error: str | None = None
     client_id: str | None = None
+    acr: str | None = None
+    amr: list[str] = field(default_factory=list)
+    auth_time: int | None = None
     actor: dict[str, str | None] | None = None
     workload_type: Literal["spiffe", "autonomous_app"] | None = None
 
@@ -44,6 +47,9 @@ class OAuthResult:
             "scopes": list(self.scopes),
             "error": self.error,
             "clientId": self.client_id,
+            "acr": self.acr,
+            "amr": list(self.amr),
+            "authTime": self.auth_time,
             "actor": self.actor,
             "workloadType": self.workload_type,
         }

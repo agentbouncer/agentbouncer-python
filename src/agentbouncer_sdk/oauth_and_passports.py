@@ -1,6 +1,9 @@
 # src/agentbouncer_sdk/oauth_and_passports.py
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import re
 import time
@@ -10,7 +13,6 @@ from urllib.parse import urlsplit
 from .contracts import canonical_signature_agent
 from .jwk_crypto import (
     SUPPORTED_JWS_ALGS,
-    b64url_decode,
     compute_jwk_thumbprint,
     decode_unverified_jwt,
     parse_iso_ms,
@@ -26,6 +28,10 @@ from .types import (
 AgentKitVerifier = Callable[[str, str, str], Awaitable[dict[str, Any]]]
 
 _SAFE_SKYFIRE_ALGS = ("EdDSA", "ES256", "ES384", "ES512", "RS256", "RS384", "RS512", "PS256")
+_DEFAULT_ACP_VERSIONS = ("2026-04-17", "2026-01-30")
+_BEARER_STRICT_RE = re.compile(r"^Bearer[ \t]+([^\s]+)$", re.IGNORECASE)
+_DEFAULT_AGENTKIT_ISSUED_AT_TTL_MS = 5 * 60 * 1000  # 5 minutes per @worldcoin/agentkit spec
+_CLOCK_SKEW_MS = 30_000
 
 
 def _is_compatible_typ(configured: str, actual_typ: str | None) -> bool:
@@ -120,6 +126,13 @@ def verify_local_oauth_token(bundle: Mapping[str, Any], raw_token: str | None) -
                 client_id = raw_cid[:300]
                 break
 
+        raw_acr = payload.get("acr")
+        acr = raw_acr.strip()[:300] if isinstance(raw_acr, str) and raw_acr.strip() else None
+        raw_amr = payload.get("amr")
+        amr = [x for x in raw_amr if isinstance(x, str) and x][:20] if isinstance(raw_amr, list) else []
+        raw_at = payload.get("auth_time")
+        auth_time = int(raw_at) if isinstance(raw_at, (int, float)) and not isinstance(raw_at, bool) else None
+
         actor = None
         act = payload.get("act")
         if isinstance(act, dict):
@@ -143,6 +156,9 @@ def verify_local_oauth_token(bundle: Mapping[str, Any], raw_token: str | None) -
             issuer=issuer["issuer"],
             scopes=scopes,
             client_id=client_id,
+            acr=acr,
+            amr=amr,
+            auth_time=auth_time,
             actor=actor,
             workload_type=workload_type,
         )
@@ -151,6 +167,7 @@ def verify_local_oauth_token(bundle: Mapping[str, Any], raw_token: str | None) -
 
 
 def _decode_agentkit_payload(raw_header: str) -> dict[str, Any] | None:
+    """Decode raw JSON, standard Base64 (btoa used by @worldcoin/agentkit >= 0.2.x), or Base64URL."""
     trimmed = raw_header.strip()
     if not trimmed or len(trimmed) > 16_384:
         return None
@@ -158,8 +175,10 @@ def _decode_agentkit_payload(raw_header: str) -> dict[str, Any] | None:
         if trimmed.startswith("{"):
             parsed = json.loads(trimmed)
             return parsed if isinstance(parsed, dict) else None
-        decoded = b64url_decode(trimmed).decode("utf-8")
-        if decoded.startswith("{"):
+        norm_b64 = trimmed.replace("-", "+").replace("_", "/").rstrip("=")
+        padded = norm_b64 + "=" * (-len(norm_b64) % 4)
+        decoded = base64.b64decode(padded.encode("ascii"), validate=True).decode("utf-8")
+        if decoded.strip().startswith("{"):
             parsed = json.loads(decoded)
             return parsed if isinstance(parsed, dict) else None
     except Exception:
@@ -173,20 +192,39 @@ async def _inspect_world_agentkit(
     url: str,
     method: str,
     expected_host: str,
+    expected_hostname: str,
     verifier: AgentKitVerifier | None,
 ) -> AgentPassportEvidence | None:
     if not raw_header:
         return None
 
-    parsed = _decode_agentkit_payload(raw_header) or {}
+    parsed_opt = _decode_agentkit_payload(raw_header)
+    if parsed_opt is None and verifier is not None:
+        return AgentPassportEvidence(
+            "world_agentkit",
+            "HUMAN_BACKED_WALLET",
+            "header",
+            "invalid",
+            "world-agentbook",
+            score=0,
+            claims={"reason": "malformed_agentkit_header"},
+        )
+
+    parsed = parsed_opt or {}
     raw_addr = parsed.get("address")
     address = raw_addr.strip()[:128] if isinstance(raw_addr, str) else None
     raw_chain = parsed.get("chainId")
     chain_id = str(raw_chain)[:64] if isinstance(raw_chain, (str, int)) and not isinstance(raw_chain, bool) else None
+    raw_sig_type = parsed.get("type")
+    sig_type = raw_sig_type.strip()[:32] if isinstance(raw_sig_type, str) and raw_sig_type.strip() else None
+    raw_nonce = parsed.get("nonce")
+    nonce = raw_nonce.strip()[:128] if isinstance(raw_nonce, str) and raw_nonce.strip() else None
     raw_domain = parsed.get("domain")
     domain = raw_domain.strip()[:255] if isinstance(raw_domain, str) else None
+    raw_uri = parsed.get("uri")
+    uri = raw_uri.strip()[:1024] if isinstance(raw_uri, str) and raw_uri.strip() else None
 
-    if domain and domain.lower() != expected_host:
+    if domain and domain.lower() not in (expected_host, expected_hostname):
         return AgentPassportEvidence(
             "world_agentkit",
             "HUMAN_BACKED_WALLET",
@@ -198,13 +236,81 @@ async def _inspect_world_agentkit(
             claims={"reason": "domain_mismatch", "domain": domain, "expectedHost": expected_host},
         )
 
+    if uri:
+        parsed_uri = urlsplit(uri)
+        uri_host = (
+            f"{parsed_uri.hostname}:{parsed_uri.port}"
+            if parsed_uri.port and parsed_uri.port not in (80, 443)
+            else (parsed_uri.hostname or "")
+        ).lower()
+        if not uri_host or uri_host != expected_host:
+            return AgentPassportEvidence(
+                "world_agentkit",
+                "HUMAN_BACKED_WALLET",
+                "header",
+                "invalid",
+                "world-agentbook",
+                subject=address,
+                score=0,
+                claims={"reason": "uri_mismatch", "uri": uri, "expectedHost": expected_host},
+            )
+
+    now_ms = int(time.time() * 1000)
     raw_exp = parsed.get("expirationTime")
+    raw_iat = parsed.get("issuedAt")
+    raw_nbf = parsed.get("notBefore")
+
+    if isinstance(raw_iat, str):
+        try:
+            iat_ms = parse_iso_ms(raw_iat)
+        except Exception:
+            iat_ms = now_ms + _CLOCK_SKEW_MS + 10_000
+        if iat_ms > now_ms + _CLOCK_SKEW_MS:
+            return AgentPassportEvidence(
+                "world_agentkit",
+                "HUMAN_BACKED_WALLET",
+                "header",
+                "invalid",
+                "world-agentbook",
+                subject=address,
+                score=0,
+                claims={"reason": "invalid_issued_at"},
+            )
+        if not isinstance(raw_exp, str) and iat_ms <= now_ms - (_DEFAULT_AGENTKIT_ISSUED_AT_TTL_MS + _CLOCK_SKEW_MS):
+            return AgentPassportEvidence(
+                "world_agentkit",
+                "HUMAN_BACKED_WALLET",
+                "header",
+                "invalid",
+                "world-agentbook",
+                subject=address,
+                score=0,
+                claims={"reason": "expired"},
+            )
+
+    if isinstance(raw_nbf, str):
+        try:
+            nbf_ms = parse_iso_ms(raw_nbf)
+        except Exception:
+            nbf_ms = now_ms + _CLOCK_SKEW_MS + 10_000
+        if nbf_ms > now_ms + _CLOCK_SKEW_MS:
+            return AgentPassportEvidence(
+                "world_agentkit",
+                "HUMAN_BACKED_WALLET",
+                "header",
+                "invalid",
+                "world-agentbook",
+                subject=address,
+                score=0,
+                claims={"reason": "not_yet_valid"},
+            )
+
     if isinstance(raw_exp, str):
         try:
             exp_ms = parse_iso_ms(raw_exp)
         except Exception:
             exp_ms = 0
-        if exp_ms <= int(time.time() * 1000) - 30_000:
+        if exp_ms <= now_ms - _CLOCK_SKEW_MS:
             return AgentPassportEvidence(
                 "world_agentkit",
                 "HUMAN_BACKED_WALLET",
@@ -231,6 +337,7 @@ async def _inspect_world_agentkit(
                     claims={
                         "reason": checked.get("reason") or "verification_failed",
                         "chainId": checked.get("chainId") or chain_id,
+                        **({"signatureType": sig_type} if sig_type else {}),
                     },
                 )
             human_id = checked.get("humanId")
@@ -243,7 +350,12 @@ async def _inspect_world_agentkit(
                 subject=checked.get("walletAddress") or address,
                 human_id=human_id,
                 score=90 if human_id else 70,
-                claims={"chainId": checked.get("chainId") or chain_id, "humanBacked": bool(human_id)},
+                claims={
+                    "chainId": checked.get("chainId") or chain_id,
+                    "humanBacked": bool(human_id),
+                    **({"signatureType": sig_type} if sig_type else {}),
+                    **({"nonce": nonce} if nonce else {}),
+                },
             )
         except Exception:
             return AgentPassportEvidence(
@@ -264,7 +376,12 @@ async def _inspect_world_agentkit(
         "presented",
         "world-agentbook",
         subject=address,
-        claims={"chainId": chain_id, "domain": domain},
+        claims={
+            "chainId": chain_id,
+            "domain": domain,
+            **({"signatureType": sig_type} if sig_type else {}),
+            **({"nonce": nonce} if nonce else {}),
+        },
     )
 
 
@@ -363,6 +480,8 @@ async def resolve_request_passports(
     bundle: Mapping[str, Any],
     provider: Mapping[str, Any] | None,
     signature_agent: str | None,
+    signature_protocol: str | None = None,
+    ucp_profile_url: str | None = None,
     signer_jwk: Mapping[str, Any] | None,
     oauth: OAuthResult,
     headers: Mapping[str, str],
@@ -374,7 +493,12 @@ async def resolve_request_passports(
     now_ms = int(time.time() * 1000)
     passports: list[AgentPassportEvidence] = []
     parsed_url = urlsplit(url)
-    expected_host = (f"{parsed_url.hostname}:{parsed_url.port}" if parsed_url.port else (parsed_url.hostname or "")).lower()
+    expected_hostname = (parsed_url.hostname or "").lower()
+    expected_host = (
+        f"{expected_hostname}:{parsed_url.port}"
+        if parsed_url.port and parsed_url.port not in (80, 443)
+        else expected_hostname
+    )
     lower_headers = {k.lower(): v for k, v in headers.items()}
 
     thumbprint: str | None = None
@@ -401,6 +525,76 @@ async def resolve_request_passports(
                     human_id=item.get("humanId"),
                     score=item.get("score"),
                     claims=item.get("claims"),
+                )
+            )
+
+    if signature_protocol in ("google_ucp", "ucp"):
+        if not any(p.scheme == "ucp" and p.status == "verified" for p in passports):
+            passports.append(
+                AgentPassportEvidence(
+                    scheme="ucp",
+                    assertion_type="UCP_RFC9421_SIGNATURE",
+                    source="header",
+                    status="verified",
+                    issuer=signature_agent or "ucp",
+                    subject=ucp_profile_url or signature_agent,
+                    human_id=oauth.sub if oauth.authenticated else None,
+                    score=95 if signature_protocol == "google_ucp" else 80,
+                    claims={"popBound": True},
+                )
+            )
+        if signature_protocol == "google_ucp" and not any(p.scheme == "google_ucp" and p.status == "verified" for p in passports):
+            passports.append(
+                AgentPassportEvidence(
+                    scheme="google_ucp",
+                    assertion_type="GOOGLE_UCP_PLATFORM",
+                    source="header",
+                    status="verified",
+                    issuer=signature_agent or "https://ucp.goog",
+                    subject=ucp_profile_url or signature_agent,
+                    human_id=oauth.sub if oauth.authenticated else None,
+                    score=95,
+                    claims={"popBound": True},
+                )
+            )
+
+    # World Agent Pass (https://auth.world.org / https://world.org/oidc/acr/*)
+    is_world_iss = oauth.issuer in ("https://auth.world.org", "https://sandbox.auth.world.org")
+    is_world_acr = isinstance(oauth.acr, str) and oauth.acr.startswith("https://world.org/oidc/acr/")
+    if oauth.authenticated and (is_world_iss or is_world_acr):
+        is_orb = isinstance(oauth.acr, str) and "/orb" in oauth.acr
+        is_selfie = isinstance(oauth.acr, str) and ("/selfie" in oauth.acr or "face" in oauth.acr)
+        w_score = 95 if is_orb else (90 if is_selfie else 85)
+        w_claims: dict[str, Any] = {}
+        if oauth.acr:
+            w_claims["acr"] = oauth.acr
+        if oauth.auth_time is not None:
+            w_claims["authTime"] = oauth.auth_time
+
+        passports.append(
+            AgentPassportEvidence(
+                scheme="world_agent_pass",
+                assertion_type="WORLD_ID_ORB_VERIFIED" if is_orb else ("WORLD_ID_SELFIE_VERIFIED" if is_selfie else "WORLD_ID_AGENT_PASS"),
+                source="oauth",
+                status="verified",
+                issuer=oauth.issuer or "https://auth.world.org",
+                subject=oauth.sub,
+                human_id=oauth.sub,
+                score=w_score,
+                claims=w_claims or None,
+            )
+        )
+        if (is_orb or is_selfie) and not any(p.scheme == "human_verified" and p.status == "verified" for p in passports):
+            passports.append(
+                AgentPassportEvidence(
+                    scheme="human_verified",
+                    assertion_type="WORLD_ID_ORB" if is_orb else "WORLD_ID_SELFIE",
+                    source="oauth",
+                    status="verified",
+                    issuer=oauth.issuer or "https://auth.world.org",
+                    subject=oauth.sub,
+                    human_id=oauth.sub,
+                    score=w_score,
                 )
             )
 
@@ -438,10 +632,11 @@ async def resolve_request_passports(
         url=url,
         method=method,
         expected_host=expected_host,
+        expected_hostname=expected_hostname,
         verifier=agent_kit_verifier,
     )
     if agentkit:
-        passports.append(agentkit)
+        passports.append(agentKit_ev := agentkit)  # noqa: F841
 
     card_url = (lower_headers.get("a2a-agent-card") or lower_headers.get("x-a2a-agent-card") or "").strip()
     has_verified_a2a = any(p.scheme == "a2a_signed_card" and p.status == "verified" for p in passports)
@@ -586,5 +781,101 @@ def create_payment_passport_verifier(
             else:
                 evidences.append(AgentPassportEvidence("x402", "X402_PAYMENT_PROOF", "header", "presented", "x402"))
         return evidences or None
+
+    return _verifier
+
+
+def create_constant_time_token_matcher(tokens: Sequence[str]) -> Callable[[str | None], bool]:
+    digests = [hashlib.sha256(t.strip().encode("utf-8")).digest() for t in tokens if t and t.strip()]
+
+    def _match(candidate: str | None) -> bool:
+        if not candidate or not digests:
+            return False
+        cand_digest = hashlib.sha256(candidate.strip().encode("utf-8")).digest()
+        matched = False
+        for d in digests:
+            if hmac.compare_digest(cand_digest, d):
+                matched = True
+        return matched
+
+    return _match
+
+
+def create_acp_passport_verifier(
+    *,
+    enabled: bool = True,
+    bearer_tokens: Sequence[str] | None = None,
+    supported_api_versions: Sequence[str] | None = None,
+    require_api_version_header: bool = True,
+) -> CustomPassportVerifier:
+    allowed_versions = set(supported_api_versions or _DEFAULT_ACP_VERSIONS)
+    token_list = list(bearer_tokens or [])
+    match_bearer = create_constant_time_token_matcher(token_list)
+
+    async def _verifier(ctx: PassportVerifierContext) -> AgentPassportEvidence | None:
+        if not enabled:
+            return None
+
+        api_version = (ctx.headers.get("api-version") or "").strip() or None
+        raw_auth = (ctx.headers.get("authorization") or "").strip()
+        m = _BEARER_STRICT_RE.match(raw_auth) if raw_auth else None
+        bearer = m.group(1) if m else None
+        is_matched = match_bearer(bearer)
+
+        if not api_version and not is_matched:
+            return None
+
+        if api_version and api_version not in allowed_versions:
+            return AgentPassportEvidence(
+                "acp", "ACP_API_REQUEST", "header", "invalid", "acp", score=0, claims={"reason": "unsupported_acp_api_version", "apiVersion": api_version}
+            )
+
+        if require_api_version_header and not api_version:
+            return AgentPassportEvidence(
+                "acp", "ACP_API_REQUEST", "header", "invalid", "acp", score=0, claims={"reason": "missing_acp_api_version"}
+            )
+
+        raw_ts = (ctx.headers.get("timestamp") or "").strip()
+        if raw_ts:
+            try:
+                ts_ms = int(raw_ts) * 1000 if raw_ts.isdigit() else parse_iso_ms(raw_ts)
+            except Exception:
+                ts_ms = 0
+            if abs(int(time.time() * 1000) - ts_ms) > 300_000:
+                return AgentPassportEvidence(
+                    "acp", "ACP_API_REQUEST", "header", "invalid", "acp", score=0, claims={"reason": "acp_timestamp_expired"}
+                )
+
+        if is_matched:
+            return AgentPassportEvidence(
+                "acp",
+                "ACP_MERCHANT_TOKEN",
+                "header",
+                "verified",
+                "acp",
+                subject="acp-platform-client",
+                score=92,
+                claims={"apiVersion": api_version or "2026-04-17", "idempotencyKey": ctx.headers.get("idempotency-key")},
+            )
+
+        if ctx.oauth.authenticated:
+            return AgentPassportEvidence(
+                "acp",
+                "ACP_OAUTH_DELEGATED",
+                "oauth",
+                "verified",
+                ctx.oauth.issuer or "acp",
+                subject=ctx.oauth.client_id or ctx.oauth.sub,
+                human_id=ctx.oauth.sub,
+                score=90,
+                claims={"apiVersion": api_version or "2026-04-17"},
+            )
+
+        if bearer and token_list and bearer.count(".") != 2:
+            return AgentPassportEvidence(
+                "acp", "ACP_API_REQUEST", "header", "invalid", "acp", score=0, claims={"reason": "invalid_acp_bearer_token"}
+            )
+
+        return AgentPassportEvidence("acp", "ACP_API_REQUEST", "header", "presented", "acp", claims={"apiVersion": api_version})
 
     return _verifier
