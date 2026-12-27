@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agentbouncer-sdk"
-version = "1.2.0"
+version = "1.2.1"
 description = "Official Python SDK for protecting FastMCP/FastAPI MCP servers, Google UCP, OpenAI/Stripe ACP commerce, and signing AI agent requests"
 readme = "README.md"
 license = "MIT"

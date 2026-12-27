@@ -37,7 +37,7 @@ from .telemetry import TelemetryBuffer
 from .types import AccessDecision, CustomPassportVerifier, PolicyBundleSnapshot, VerificationResult
 from .ucp_resolver import UcpProfileResolver
 
-SDK_VERSION = "1.2.0"
+SDK_VERSION = "1.2.1"
 _COOKIE_ONLY_HEADERS = frozenset({"cookie", "set-cookie"})
 _BEARER_STRICT_RE = re.compile(r"^Bearer[ \t]+([^\s]+)$", re.IGNORECASE)
 _TIER2_SCHEMES = frozenset(
@@ -61,7 +61,6 @@ _STANDALONE_SCHEMES = frozenset(
     {
         "agentbouncer_passport",
         "world_agentkit",
-        "world_agent_pass",
         "spiffe",
         "mtls_client_cert",
         "enterprise_oidc",
@@ -196,6 +195,7 @@ async def _verify_locally(
             for p in verified_passports
             if p.scheme in _STANDALONE_SCHEMES
             and (p.scheme != "agentbouncer_passport" or (p.claims or {}).get("popBound") is False)
+            and (p.scheme != "acp" or p.assertion_type == "ACP_MERCHANT_TOKEN")
         ),
         None,
     )
@@ -440,9 +440,9 @@ class AgentBouncer:
         self._ucp_resolver = UcpProfileResolver(http_client=self._http, ucp_options=ucp_options)
 
         acp_cfg = dict(acp_options) if acp_options else {}
-        self._acp_enabled = bool(acp_cfg.get("enabled", True))
         raw_acp_tokens = acp_cfg.get("bearer_tokens") or acp_cfg.get("bearerTokens") or []
         self._acp_tokens = list(raw_acp_tokens) if isinstance(raw_acp_tokens, Sequence) and not isinstance(raw_acp_tokens, str) else []
+        self._acp_enabled = bool(acp_cfg.get("enabled") is True or len(self._acp_tokens) > 0)
         self._acp_token_matcher = create_constant_time_token_matcher(self._acp_tokens)
 
         built_in_verifiers: list[CustomPassportVerifier] = []
@@ -742,12 +742,31 @@ class AgentBouncer:
                 self._report_blocked_ip(eff_ip, "rate_limit_ceiling_exceeded", auto_block_min, bundle["bundleSequence"])
                 return fin(VerificationResult(verified=False, allowed=False, reason="rate_limit_exceeded", retry_after_seconds=pre_rl.retry_after_seconds, checks={"rateLimit": "exceeded", "policy": "blocked"}))
 
+        async def _charge_failed_candidate() -> VerificationResult | None:
+            if not (ddos_enabled and eff_ip and has_candidate_sig):
+                return None
+            c_rl = await self._rate_limit_store.consume(f"ceil:{eff_ip}", ceil_limit, window_ms)
+            if not c_rl.allowed:
+                self._report_blocked_ip(eff_ip, "rate_limit_ceiling_exceeded", auto_block_min, bundle["bundleSequence"])
+                return fin(VerificationResult(verified=False, allowed=False, reason="rate_limit_exceeded", retry_after_seconds=c_rl.retry_after_seconds, checks={"rateLimit": "exceeded", "policy": "blocked"}))
+            a_rl = await self._rate_limit_store.consume(f"anon:{eff_ip}", anon_limit, window_ms)
+            if not a_rl.allowed:
+                self._report_blocked_ip(eff_ip, "unverified_rate_limit_exceeded", auto_block_min, bundle["bundleSequence"])
+                return fin(VerificationResult(verified=False, allowed=False, reason="rate_limit_exceeded", retry_after_seconds=a_rl.retry_after_seconds, checks={"rateLimit": "exceeded", "policy": "blocked"}))
+            return None
+
         body_bytes = body_to_bytes(body) if body is not None else b""
         if len(body_bytes) > self._max_body_bytes:
+            rl_hit = await _charge_failed_candidate()
+            if rl_hit is not None:
+                return rl_hit
             return fin(VerificationResult(verified=False, allowed=False, reason="request_body_verification_failed", checks={"contentDigest": "invalid", "policy": "blocked"}))
 
         dig_present, dig_valid, dig_norm = verify_raw_content_digest_header(body_bytes, lower_hdrs.get("content-digest"))
         if dig_present and dig_valid is not True:
+            rl_hit = await _charge_failed_candidate()
+            if rl_hit is not None:
+                return rl_hit
             return fin(VerificationResult(verified=False, allowed=False, reason="content_digest_mismatch", checks={"contentDigest": "invalid", "policy": "blocked"}))
 
         try:
@@ -758,6 +777,9 @@ class AgentBouncer:
             )
             resolved_token = self._resolve_oauth_user_token(extracted_tok, lower_hdrs)
         except ValueError:
+            rl_hit = await _charge_failed_candidate()
+            if rl_hit is not None:
+                return rl_hit
             return fin(VerificationResult(verified=False, allowed=False, reason="malformed_authorization", checks={"oauth": "invalid", "policy": "blocked"}))
 
         result = await _verify_locally(

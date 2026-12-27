@@ -351,7 +351,9 @@ async def verify_http_signature(
         )
         if outcome["status"] == "valid":
             return outcome
-        last_failure = outcome
+        non_spoofing = {"unknown_keyid", "unsupported_tag"}
+        if last_failure is None or (last_failure.get("reason") in non_spoofing and outcome.get("reason") not in non_spoofing):
+            last_failure = outcome
 
     return last_failure or {
         "status": "invalid",

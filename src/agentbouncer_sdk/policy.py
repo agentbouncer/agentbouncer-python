@@ -75,15 +75,19 @@ def evaluate_policy(
 
         min_trust = rule.get("minTrustScore", 0)
         max_abuse = rule.get("maxAbuseScore", 100)
-        if sig_status == "valid" and (min_trust > 0 or max_abuse < 100):
-            if not sig_provider:
-                if min_trust > 0:
-                    blocked_by_reputation = True
-                    continue
-            else:
-                if sig_provider.get("trustScore", 0) < min_trust or sig_provider.get("abuseScore", 0) > max_abuse:
-                    blocked_by_reputation = True
-                    continue
+        if min_trust > 0 or max_abuse < 100:
+            if sig_status == "valid":
+                if not sig_provider:
+                    if min_trust > 0:
+                        blocked_by_reputation = True
+                        continue
+                else:
+                    if sig_provider.get("trustScore", 0) < min_trust or sig_provider.get("abuseScore", 0) > max_abuse:
+                        blocked_by_reputation = True
+                        continue
+            elif not needs_sig:
+                blocked_by_reputation = True
+                continue
 
         pk_scopes = rule.get("projectKeyScopes", [])
         sig_pk = signature.get("projectKey")
@@ -96,7 +100,7 @@ def evaluate_policy(
             if signer_type is None or signer_type not in rule.get("signerTypes", ["PROVIDER", "PROJECT_KEY"]):
                 continue
 
-        requirements: list[ Any ] = []
+        requirements: list[Any] = []
         if needs_sig and sig_status != "valid":
             requirements.append("agent_identity")
         oauth_scopes = rule.get("oauthScopes", [])

@@ -283,6 +283,7 @@ class UcpProfileResolver:
                 norm_url,
                 headers={"accept": "application/json, application/jwk-set+json"},
                 timeout=5.0,
+                follow_redirects=False,
             )
             if res.is_redirect or res.status_code != 200 or len(res.content) > MAX_PROFILE_BYTES:
                 return None

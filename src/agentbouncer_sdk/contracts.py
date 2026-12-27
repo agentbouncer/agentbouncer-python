@@ -147,6 +147,8 @@ def parse_policy_bundle(raw: Any) -> dict[str, Any]:
                 raise ValueError("project_key_scopes_require_signature")
             if rule["oauthScopes"] and not needs_oauth:
                 raise ValueError("oauth_scopes_require_oauth")
+            if (rule["minTrustScore"] > 0 or rule["maxAbuseScore"] < 100) and not needs_sig:
+                raise ValueError("reputation_bounds_require_signature")
 
     oauth_issuers = raw.get("oauthIssuers", [])
     if not isinstance(oauth_issuers, list) or len(oauth_issuers) > 100:
