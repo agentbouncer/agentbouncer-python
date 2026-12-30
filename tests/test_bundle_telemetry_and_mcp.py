@@ -170,6 +170,40 @@ async def test_telemetry_buffer_aggregation_retry_and_drop() -> None:
         await buf.aclose()
 
 
+@pytest.mark.parametrize("status", [400, 408, 429, 503, 200])
+async def test_telemetry_invalid_json_preserves_delivery_rules(status: int) -> None:
+    bodies: list[bytes] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        bodies.append(req.content)
+        if len(bodies) == 1:
+            return httpx.Response(status, headers={"content-type": "application/json"}, content=b"{")
+        return httpx.Response(200, json={"ok": True, "acceptedItems": 1, "acceptedEvents": 1})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        buf = TelemetryBuffer(
+            api_key="ab_test",
+            telemetry_url="https://control.agentbouncer.test/api/v1/telemetry/batch",
+            sdk_version="1.2.1",
+            http_client=http,
+        )
+        buf.record(VerificationResult(verified=False, allowed=False, reason="unknown_keyid"))
+        with pytest.raises(RuntimeError, match=f"telemetry_delivery_failed:{status}"):
+            await buf.flush()
+
+        buf.record(VerificationResult(verified=True, allowed=True, reason=None))
+        await buf.flush()
+        await buf.flush()
+        assert buf.dropped_events == (1 if status == 400 else 0)
+        if status == 400:
+            assert len(bodies) == 2
+        else:
+            assert len(bodies) == 3
+            assert bodies[1] == bodies[0]
+        assert json.loads(bodies[-1])["items"][0]["allowed"] is True
+        await buf.aclose()
+
+
 async def test_monitor_only_ddos_local_autoblock_and_reverse_proxy_ip() -> None:
     bnd_priv, bnd_pub = generate_ed25519_jwk_pair("bundle-key-1")
     bundle = build_test_bundle(

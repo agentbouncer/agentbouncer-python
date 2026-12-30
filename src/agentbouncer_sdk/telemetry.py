@@ -172,7 +172,13 @@ class TelemetryBuffer:
                     "user-agent": f"agentbouncer-sdk-python/{self._sdk_version}",
                 },
             )
-            ack = res.json() if res.headers.get("content-type", "").startswith("application/json") else None
+            ack = None
+            if res.status_code == 200 and res.headers.get("content-type", "").startswith("application/json"):
+                try:
+                    ack = res.json()
+                except ValueError:
+                    # An unreadable acknowledgement cannot confirm delivery.
+                    pass
             ok = (
                 res.status_code == 200
                 and isinstance(ack, dict)
