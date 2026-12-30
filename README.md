@@ -220,6 +220,41 @@ async with httpx.AsyncClient(auth=signer.httpx_auth()) as client:
     res = await client.post("https://mcp.example.com/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"})
 ```
 
+### Long-lived async MCP clients
+
+On Windows with CPython 3.14 and HTTPX 0.29.0, a closed tool response
+can remain reachable through its bound stream until cyclic collection.
+For clients that create many short-lived SSE connections, each cycle can
+also retain a transport receive buffer. If you observe this pattern, the
+[optional response hook](examples/mcp_response.py) releases the bound
+stream when the response closes. It preserves HTTPX's normal stream
+close and elapsed-time handling.
+
+Use the hook with the signer above and pass the same client to the MCP
+transport. The hook lives in this checkout's examples directory.
+Run from the repository root with the Python MCP client installed.
+
+```python
+from examples.mcp_response import release_closed_stream
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+async with httpx.AsyncClient(
+    auth=signer.httpx_auth(),
+    event_hooks={"response": [release_closed_stream]},
+) as http:
+    async with streamable_http_client(url, http_client=http) as (rx, tx, _):
+        async with ClientSession(rx, tx) as session:
+            await session.initialize()
+            tools = await session.list_tools()
+```
+
+To check response lifetime locally, install the SDK with its development
+extras plus FastMCP, MCP and Uvicorn. Run
+`python -m pytest -q tests/test_mcp_response.py` on CPython. The test
+uses a local FastMCP server and checks weak references after shutdown
+with automatic cyclic collection temporarily paused.
+
 ## Development & Testing
 
 The repository includes an offline `pytest` suite covering V2 policy evaluation, Ed25519 JWS policy bundle verification & rollback protection, multi-algorithm RFC 9421 signing & verification (`Ed25519`, `ECDSA P-256/P-384`, `RSA-PSS` / `RS256`), Google UCP (`sig-ucp`), OpenAI/Stripe ACP (`2026-04-17`), 24h idempotency, World AgentKit / World Agent Pass, RFC 9530 `Content-Digest`, OAuth 2.1 / PoP passports, pre-crypto DDoS rate limiting, and pure ASGI MCP single/batch guards.
