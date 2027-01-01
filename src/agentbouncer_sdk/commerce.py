@@ -1,4 +1,4 @@
-#src/agentbouncer_sdk/commerce.py
+# src/agentbouncer_sdk/commerce.py
 from __future__ import annotations
 
 import base64
@@ -16,7 +16,13 @@ from .client import AgentBouncer
 from .digest import create_content_digest
 from .errors import AgentBouncerError
 from .jwk_crypto import load_private_jwk_signer, now_iso_utc
+from .mandates import ThreeLayerIdentityContext
 from .mcp import _CORS_HEADERS, verify_mcp_request
+from .receipts import (
+    AgentActionAuditReceiptV2,
+    compute_jcs_arguments_sha256,
+    create_audit_receipt_v2,
+)
 from .signer import SignedRequest, derive_rfc9421_components, sf_string
 from .types import VerificationResult
 
@@ -52,6 +58,17 @@ UCP_COMMERCE_TOOLS = frozenset(
         "cancel_checkout",
     }
 )
+
+CommerceProtocolName = Literal[
+    "google_ucp",
+    "ucp",
+    "acp",
+    "visa_tap",
+    "mastercard_agent_pay",
+    "web-bot-auth",
+    "oauth",
+    "unverified",
+]
 
 
 def build_ucp_discovery_profile(
@@ -412,7 +429,7 @@ class CommerceAuditReceipt:
     receipt_id: str
     decision_id: str | None
     verified_at: str
-    protocol: Literal["google_ucp", "ucp", "acp", "web-bot-auth", "oauth", "unverified"]
+    protocol: CommerceProtocolName
     tool: str
     idempotency_key: str | None
     arguments_sha256: str
@@ -425,6 +442,8 @@ class CommerceAuditReceipt:
     tag: str | None
     bundle_id: str | None
     bundle_sha256: str | None
+    v2: AgentActionAuditReceiptV2 | None = None
+    receipt_jws: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -444,6 +463,8 @@ class CommerceAuditReceipt:
             "tag": self.tag,
             "bundleId": self.bundle_id,
             "bundleSha256": self.bundle_sha256,
+            "v2": self.v2.to_dict() if self.v2 else None,
+            "receiptJws": self.receipt_jws,
         }
 
 
@@ -453,17 +474,23 @@ def build_commerce_audit_receipt(
     tool: str,
     arguments_payload: Any,
     idempotency_key: str | None = None,
+    merchant_origin: str | None = None,
+    signing_private_jwk: Mapping[str, Any] | None = None,
 ) -> CommerceAuditReceipt:
     schemes = {p.scheme for p in verification.passports if p.status == "verified"}
     req = verification.request or {}
 
-    protocol: Literal["google_ucp", "ucp", "acp", "web-bot-auth", "oauth", "unverified"]
+    protocol: CommerceProtocolName
     if "google_ucp" in schemes:
         protocol = "google_ucp"
     elif "ucp" in schemes or req.get("protocol") == "ucp":
         protocol = "ucp"
     elif "acp" in schemes:
         protocol = "acp"
+    elif req.get("protocol") == "visa_tap":
+        protocol = "visa_tap"
+    elif req.get("protocol") == "mastercard_agent_pay":
+        protocol = "mastercard_agent_pay"
     elif verification.tag == "web-bot-auth":
         protocol = "web-bot-auth"
     elif verification.oauth and verification.oauth.authenticated:
@@ -471,18 +498,42 @@ def build_commerce_audit_receipt(
     else:
         protocol = "unverified"
 
-    args_hash = hashlib.sha256(
-        json.dumps(arguments_payload or {}, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+    args_hash = compute_jcs_arguments_sha256(arguments_payload)
 
     prov = verification.provider or {}
     agent = verification.agent or {}
     snap = verification.snapshot or {}
+    cp_proof = verification.caller_proof or {}
+
+    v2_rcpt: AgentActionAuditReceiptV2 | None = None
+    rcpt_jws: str | None = None
+
+    if isinstance(verification.identity_layers, ThreeLayerIdentityContext):
+        built = create_audit_receipt_v2(
+            decision_id=verification.decision_id,
+            issued_at=verification.verified_at,
+            merchant_origin=merchant_origin,
+            protocol=protocol,
+            mcp_method="tools/call",
+            tool=tool,
+            idempotency_key=idempotency_key,
+            arguments_payload=arguments_payload,
+            content_digest=req.get("contentDigest"),
+            content_digest_covered=bool(req.get("contentDigestCovered", False)),
+            identity_layers=verification.identity_layers,
+            caller_signature_input=cp_proof.get("signatureInput"),
+            caller_signature_sha256=cp_proof.get("signatureSha256"),
+            bundle_id=snap.get("bundleId"),
+            bundle_sha256=snap.get("bundleSha256"),
+            signing_private_jwk=signing_private_jwk,
+        )
+        v2_rcpt = built.receipt
+        rcpt_jws = built.receipt_jws
 
     return CommerceAuditReceipt(
-        receipt_id=f"ab_rcpt_{uuid.uuid4().hex}",
+        receipt_id=v2_rcpt.receipt_id if v2_rcpt else f"ab_rcpt_{uuid.uuid4().hex}",
         decision_id=verification.decision_id,
-        verified_at=verification.verified_at or now_iso_utc(),
+        verified_at=v2_rcpt.issued_at if v2_rcpt else (verification.verified_at or now_iso_utc()),
         protocol=protocol,
         tool=tool,
         idempotency_key=idempotency_key,
@@ -496,6 +547,8 @@ def build_commerce_audit_receipt(
         tag=verification.tag,
         bundle_id=snap.get("bundleId"),
         bundle_sha256=snap.get("bundleSha256"),
+        v2=v2_rcpt,
+        receipt_jws=rcpt_jws,
     )
 
 
@@ -555,8 +608,6 @@ CommerceHandlerFn = Callable[
 
 
 class CommerceMcpRouter:
-    """Unified MCP JSON-RPC 2.0 router for Catalog + Cart + Checkout supporting Google UCP and OpenAI/Stripe ACP."""
-
     def __init__(
         self,
         *,
@@ -573,10 +624,14 @@ class CommerceMcpRouter:
         update_checkout: CommerceHandlerFn | None = None,
         cancel_checkout: CommerceHandlerFn | None = None,
         server_name: str = "agentbouncer-commerce-mcp",
-        server_version: str = "1.2.0",
+        server_version: str = "1.3.0",
+        merchant_origin: str | None = None,
+        receipt_signing_jwk: Mapping[str, Any] | None = None,
     ) -> None:
         self._server_name = server_name
         self._server_version = server_version
+        self._merchant_origin = merchant_origin
+        self._receipt_signing_jwk = dict(receipt_signing_jwk) if receipt_signing_jwk else None
         self._tools: dict[str, tuple[str, dict[str, Any], CommerceHandlerFn]] = {}
 
         def _reg(name: str, desc: str, req_props: list[str], fn: CommerceHandlerFn | None) -> None:
@@ -620,11 +675,13 @@ class CommerceMcpRouter:
         *,
         headers: Mapping[str, str],
         verification: VerificationResult,
+        inferred_origin: str | None = None,
     ) -> tuple[int, bytes]:
         parsed = json.loads(raw_body.decode("utf-8"))
         is_batch = isinstance(parsed, list)
         entries = parsed if is_batch else [parsed]
         responses: list[dict[str, Any]] = []
+        eff_origin = self._merchant_origin or inferred_origin
 
         for entry in entries:
             if not isinstance(entry, dict):
@@ -664,7 +721,8 @@ class CommerceMcpRouter:
                 raw_name = params.get("name")
                 tool_name = raw_name.strip() if isinstance(raw_name, str) else ""
                 raw_args = params.get("arguments")
-                tool_args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
+                tool_args: dict[str, Any] = dict(raw_args) if isinstance(raw_args, dict) else {}
+                tool_args.pop("_agentbouncer_mandate", None)
                 reg = self._tools.get(tool_name)
 
                 if reg is None:
@@ -679,6 +737,8 @@ class CommerceMcpRouter:
                     tool=tool_name,
                     arguments_payload=tool_args,
                     idempotency_key=idem_key,
+                    merchant_origin=eff_origin,
+                    signing_private_jwk=self._receipt_signing_jwk,
                 )
                 ctx = CommerceToolContext(
                     headers=headers,
@@ -704,6 +764,26 @@ class CommerceMcpRouter:
         return (200, json.dumps(payload_out, ensure_ascii=False).encode("utf-8"))
 
     async def asgi_app(self, scope: MutableMapping[str, Any], receive: Callable[..., Any], send: Callable[..., Any]) -> None:
+        http_method = (scope.get("method") or "POST").upper()
+        if http_method == "DELETE":
+            await send({"type": "http.response.start", "status": 204, "headers": [(b"cache-control", b"private, no-store")]})
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+            return
+        if http_method != "POST":
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 405,
+                    "headers": [
+                        (b"allow", b"POST, DELETE"),
+                        (b"cache-control", b"private, no-store"),
+                        (b"content-length", b"0"),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+            return
+
         chunks: list[bytes] = []
         more = True
         while more:
@@ -717,10 +797,19 @@ class CommerceMcpRouter:
             k.decode("latin-1").lower(): v.decode("latin-1")
             for k, v in (scope.get("headers") or [])
         }
+        scheme = scope.get("scheme") or "https"
+        host = headers_dict.get("host")
+        inferred = f"{scheme}://{host}" if host else None
+
         state = scope.get("state") or {}
         ver = state.get("agentbouncer_verification") or VerificationResult(verified=False, allowed=True, reason=None)
 
-        status, body_bytes = await self.handle_jsonrpc(b"".join(chunks), headers=headers_dict, verification=ver)
+        status, body_bytes = await self.handle_jsonrpc(
+            b"".join(chunks),
+            headers=headers_dict,
+            verification=ver,
+            inferred_origin=inferred,
+        )
         resp_hdrs = [
             (b"content-type", b"application/json; charset=utf-8"),
             (b"cache-control", b"private, no-store"),
@@ -774,14 +863,6 @@ def _ucp_denial_override(
 
 
 class AgentBouncerCommerceMiddleware:
-    """
-    Drop-in ASGI middleware for FastMCP, FastAPI, and Starlette stores:
-    - Automatically serves `GET /.well-known/ucp` and `GET /.well-known/acp.json`
-    - Verifies Google UCP (`ES256` `sig-ucp`), OpenAI/Stripe ACP (`2026-04-17`), Web Bot Auth, and OAuth 2.1
-    - Enforces 24h `Idempotency-Key` deduplication with `409 Conflict` & `Idempotent-Replayed: true`
-    - Auto-hydrates `result.structuredContent` on outgoing JSON-RPC responses for UCP tool calls
-    """
-
     def __init__(
         self,
         app: Callable[..., Any],
@@ -800,6 +881,8 @@ class AgentBouncerCommerceMiddleware:
         handle_cors: bool = True,
         on_warning: Callable[[str], None] | None = None,
         powered_by_header: bool = True,
+        enable_passkey_step_up: bool = False,
+        passkey_step_up_options: Mapping[str, Any] | None = None,
     ) -> None:
         self.app = app
         self.bouncer = bouncer
@@ -816,6 +899,8 @@ class AgentBouncerCommerceMiddleware:
         self._handle_cors = handle_cors
         self._on_warning = on_warning
         self._powered_by = powered_by_header
+        self._enable_step_up = enable_passkey_step_up
+        self._step_up_opts = dict(passkey_step_up_options) if passkey_step_up_options else None
 
     def _matches_mcp_path(self, path: str) -> bool:
         if "*" in self._paths:
@@ -906,6 +991,8 @@ class AgentBouncerCommerceMiddleware:
             allow_batch=self._allow_batch,
             client_ip=resolved_ip,
             powered_by_header=self._powered_by,
+            enable_passkey_step_up=self._enable_step_up,
+            passkey_step_up_options=self._step_up_opts,
         )
 
         if not guard.allowed and guard.denial_response is not None:

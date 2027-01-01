@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping
 
 from .jwk_crypto import SUPPORTED_JWS_ALGS, parse_iso_ms
 
@@ -12,6 +12,8 @@ _B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 VALID_POLICY_MODES = frozenset({"MONITOR_ONLY", "BLOCK_UNKNOWN", "ALLOW_TIER_1_ONLY", "ALLOW_TIER_1_AND_2", "CUSTOM"})
 VALID_CREDENTIALS = frozenset({"public", "signature", "oauth", "signature_and_oauth"})
 VALID_TIERS = frozenset({"TIER_1", "TIER_2", "TIER_3", "INTERNAL_TEST", "UNKNOWN"})
+VALID_SYBIL_LEVELS = frozenset({"NONE", "LOW", "MEDIUM", "HIGH"})
+SybilResistanceLevel = Literal["NONE", "LOW", "MEDIUM", "HIGH"]
 
 _JWK_COMMON_KEYS = {"kid", "alg", "use", "key_ops", "ext", "kty"}
 
@@ -74,8 +76,69 @@ def validate_public_jwk(raw: Any) -> dict[str, Any]:
     raise ValueError("unsupported_jwk_kty")
 
 
+def parse_threat_delta_payload(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise ValueError("invalid_threat_delta_payload")
+
+    seq = raw.get("sequence", "0")
+    if not isinstance(seq, str) or not _COUNTER_RE.match(seq):
+        raise ValueError("invalid_threat_delta_sequence")
+
+    gen_at = raw.get("generatedAt")
+    if gen_at is not None:
+        if not isinstance(gen_at, str) or not gen_at:
+            raise ValueError("invalid_threat_delta_generated_at")
+        parse_iso_ms(gen_at)
+
+    revoked_keys = raw.get("revokedKeyLocators") or []
+    if not isinstance(revoked_keys, list) or len(revoked_keys) > 200_000 or not all(isinstance(x, str) and x for x in revoked_keys):
+        raise ValueError("invalid_revoked_key_locators")
+
+    revoked_mandates = raw.get("revokedMandateIds") or []
+    if not isinstance(revoked_mandates, list) or len(revoked_mandates) > 200_000 or not all(isinstance(x, str) and x for x in revoked_mandates):
+        raise ValueError("invalid_revoked_mandate_ids")
+
+    raw_principals = raw.get("sanctionedPrincipals") or []
+    if not isinstance(raw_principals, list) or len(raw_principals) > 200_000:
+        raise ValueError("invalid_sanctioned_principals")
+
+    clean_principals: list[dict[str, Any]] = []
+    for sp in raw_principals:
+        if not isinstance(sp, Mapping):
+            raise ValueError("invalid_sanctioned_principal")
+        anchor_id = sp.get("anchorId")
+        action = sp.get("action")
+        if not isinstance(anchor_id, str) or not anchor_id or action not in ("BLOCK", "QUARANTINE"):
+            raise ValueError("invalid_sanctioned_principal_fields")
+        abuse_score = sp.get("abuseScore", 100)
+        if not isinstance(abuse_score, int) or isinstance(abuse_score, bool) or not (0 <= abuse_score <= 100):
+            raise ValueError("invalid_sanctioned_principal_abuse_score")
+        expires_at = sp.get("expiresAt")
+        if expires_at is not None:
+            if not isinstance(expires_at, str) or not expires_at:
+                raise ValueError("invalid_sanctioned_principal_expires_at")
+            parse_iso_ms(expires_at)
+        clean_principals.append(
+            {
+                "anchorId": anchor_id,
+                "action": action,
+                "abuseScore": abuse_score,
+                "expiresAt": expires_at,
+            }
+        )
+
+    out: dict[str, Any] = {
+        "sequence": seq,
+        "revokedKeyLocators": list(revoked_keys),
+        "sanctionedPrincipals": clean_principals,
+        "revokedMandateIds": list(revoked_mandates),
+    }
+    if gen_at is not None:
+        out["generatedAt"] = gen_at
+    return out
+
+
 def parse_policy_bundle(raw: Any) -> dict[str, Any]:
-    """Validate PolicyBundle v2 schema and invariants matching TypeScript BundleSchema."""
     if not isinstance(raw, dict) or raw.get("schemaVersion") != 2:
         raise ValueError("invalid_bundle_schema_version")
 
@@ -138,6 +201,13 @@ def parse_policy_bundle(raw: Any) -> dict[str, Any]:
             rule.setdefault("projectKeyScopes", [])
             rule.setdefault("requiredPassports", [])
             rule.setdefault("requireFreshSnapshot", False)
+            rule.setdefault("minPrincipalSybilResistance", "NONE")
+            rule.setdefault("requireIntentMandate", False)
+
+            if rule["minPrincipalSybilResistance"] not in VALID_SYBIL_LEVELS:
+                raise ValueError("invalid_min_principal_sybil_resistance")
+            if not isinstance(rule["requireIntentMandate"], bool):
+                raise ValueError("invalid_require_intent_mandate")
 
             needs_sig = cred in ("signature", "signature_and_oauth")
             needs_oauth = cred in ("oauth", "signature_and_oauth")
@@ -190,6 +260,11 @@ def parse_policy_bundle(raw: Any) -> dict[str, Any]:
 
     for prov in providers:
         prov.setdefault("passports", [])
+        prov.setdefault("isMultiTenant", False)
+        prov.setdefault("sybilResistance", "LOW")
+        prov.setdefault("domainAgeDays", None)
+        if prov["sybilResistance"] not in VALID_SYBIL_LEVELS:
+            raise ValueError("invalid_provider_sybil_resistance")
         sig_agent = canonical_signature_agent(prov["signatureAgent"])
         for k in prov.get("keys", []):
             validate_public_jwk(k["jwk"])
@@ -197,5 +272,8 @@ def parse_policy_bundle(raw: Any) -> dict[str, Any]:
             if loc in locators:
                 raise ValueError("ambiguous_signature_key_locator")
             locators.add(loc)
+
+    if raw.get("threatDelta") is not None:
+        raw["threatDelta"] = parse_threat_delta_payload(raw["threatDelta"])
 
     return raw

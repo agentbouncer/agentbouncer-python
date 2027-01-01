@@ -1,12 +1,16 @@
 # src/agentbouncer_sdk/mcp.py
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import re
-from typing import Any, Callable, Mapping, MutableMapping, Sequence
+from typing import Any, Callable, Literal, Mapping, MutableMapping, Sequence
 from urllib.parse import urlsplit
 
 from .client import AgentBouncer, get_required_oauth_scopes, is_oauth_required, is_oauth_scope_denied
+from .jwk_crypto import parse_iso_ms
+from .receipts import compute_jcs_arguments_sha256
 from .types import ExtractedMcpOperation, McpGuardResult, McpResponsePayload, VerificationResult
 
 _CORS_HEADERS = {
@@ -16,11 +20,13 @@ _CORS_HEADERS = {
         "Content-Type, Accept, Authorization, Mcp-Session-Id, MCP-Protocol-Version, "
         "Signature, Signature-Input, Signature-Agent, UCP-Agent, Idempotency-Key, "
         "Request-Id, API-Version, Timestamp, Content-Digest, Agent-Passport, "
+        "Agent-Intent-Mandate, Verifiable-Intent, Transaction-Token, Txn-Token, "
         "AgentKit, X-AgentKit, X-Payment, Payment-Signature"
     ),
     "access-control-expose-headers": (
         "WWW-Authenticate, Accept-Signature, Mcp-Session-Id, Retry-After, "
         "Idempotent-Replayed, X-Protected-By, X-AgentBouncer-Decision-Id, "
+        "X-AgentBouncer-Approval-Url, X-AgentBouncer-Step-Up-Code, "
         "X-Payment-Response, Payment-Required"
     ),
 }
@@ -44,16 +50,104 @@ def _extract_single_rpc_op(entry: Any) -> ExtractedMcpOperation | None:
     params: dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
 
     tool: str | None = None
+    clean_args: dict[str, Any] | None = None
+    jcs_hash: str | None = None
+    embedded_mandate: str | None = None
+
     raw_name = params.get("name")
     raw_uri = params.get("uri")
     if method == "tools/call" and isinstance(raw_name, str) and raw_name.strip():
         tool = raw_name.strip()[:120]
+        raw_args = params.get("arguments")
+        copy_args: dict[str, Any] = dict(raw_args) if isinstance(raw_args, dict) else {}
+        emb = copy_args.get("_agentbouncer_mandate")
+        if isinstance(emb, str) and emb.strip():
+            embedded_mandate = emb.strip()
+            copy_args.pop("_agentbouncer_mandate", None)
+        clean_args = copy_args
+        jcs_hash = compute_jcs_arguments_sha256(copy_args)
     elif method == "prompts/get" and isinstance(raw_name, str) and raw_name.strip():
         tool = f"prompt:{raw_name.strip()[:110]}"
     elif method == "resources/read" and isinstance(raw_uri, str) and raw_uri.strip():
         tool = f"resource:{raw_uri.strip()[:110]}"
 
-    return ExtractedMcpOperation(json_rpc_id=rpc_id, method=method, action=method, tool=tool)
+    return ExtractedMcpOperation(
+        json_rpc_id=rpc_id,
+        method=method,
+        action=method,
+        tool=tool,
+        clean_arguments=clean_args,
+        jcs_arguments_sha256=jcs_hash,
+        embedded_mandate_jwt=embedded_mandate,
+    )
+
+
+def _build_step_up_challenge_mcp_response(
+    *,
+    json_rpc_id: str | int | None,
+    tool: str,
+    step_up_code: str,
+    approval_url: str,
+    expires_at: str,
+    delivery: Literal["mcp_tool_result", "jsonrpc_error"] = "mcp_tool_result",
+    decision_id: str | None = None,
+    powered_by_header: bool = True,
+) -> McpResponsePayload:
+    headers: dict[str, str] = {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "private, no-store",
+        "x-agentbouncer-approval-url": _escape_hdr_param(approval_url),
+        "x-agentbouncer-step-up-code": _escape_hdr_param(step_up_code),
+    }
+    if powered_by_header:
+        headers["x-protected-by"] = "AgentBouncer"
+        if decision_id:
+            headers["x-agentbouncer-decision-id"] = decision_id
+
+    prompt_text = "\n".join(
+        [
+            "ACTION PAUSED — HUMAN PASSKEY APPROVAL REQUIRED.",
+            f"Ask the user to review and confirm '{tool}' with Passkey (Touch ID / Face ID / PIN) at this one-time link:",
+            approval_url,
+            "Once the user confirms they have approved, retry this exact tool call with identical arguments.",
+        ]
+    )
+
+    if delivery == "jsonrpc_error":
+        err_payload = {
+            "jsonrpc": "2.0",
+            "id": json_rpc_id,
+            "error": {
+                "code": -32042,
+                "message": prompt_text,
+                "data": {
+                    "reason": "passkey_step_up_required",
+                    "stepUpCode": step_up_code,
+                    "approvalUrl": approval_url,
+                    "expiresAt": expires_at,
+                    "decisionId": decision_id,
+                },
+            },
+        }
+        return McpResponsePayload(status=403, headers=headers, body=json.dumps(err_payload).encode("utf-8"))
+
+    res_payload = {
+        "jsonrpc": "2.0",
+        "id": json_rpc_id,
+        "result": {
+            "isError": True,
+            "structuredContent": {
+                "status": "step_up_approval_required",
+                "reason": "passkey_step_up_required",
+                "tool": tool,
+                "stepUpCode": step_up_code,
+                "approvalUrl": approval_url,
+                "expiresAt": expires_at,
+            },
+            "content": [{"type": "text", "text": prompt_text}],
+        },
+    }
+    return McpResponsePayload(status=200, headers=headers, body=json.dumps(res_payload).encode("utf-8"))
 
 
 def build_mcp_www_authenticate_header(
@@ -182,10 +276,22 @@ async def verify_mcp_request(
     user_token: str | None = None,
     forward_authorization: bool = True,
     powered_by_header: bool = True,
+    enable_passkey_step_up: bool = False,
+    passkey_step_up_options: Mapping[str, Any] | None = None,
+    requested_amount_minor: str | int | None = None,
+    requested_currency: str | None = None,
+    requested_cart_digest_sha256: str | None = None,
+    requested_arguments_sha256: str | None = None,
 ) -> McpGuardResult:
     http_method = method.upper()
     eff_url = target_url or url
     hdrs = dict(headers) if headers else {}
+    step_cfg = dict(passkey_step_up_options) if passkey_step_up_options else {}
+    step_up_active = enable_passkey_step_up is True or step_cfg.get("enabled") is True
+    raw_delivery = step_cfg.get("delivery")
+    step_up_delivery: Literal["mcp_tool_result", "jsonrpc_error"] = (
+        "jsonrpc_error" if raw_delivery == "jsonrpc_error" else "mcp_tool_result"
+    )
 
     if http_method in ("GET", "DELETE"):
         syn_op = ExtractedMcpOperation(
@@ -298,10 +404,27 @@ async def verify_mcp_request(
         operations.append(extracted)
 
     first_op = operations[0]
+    extract_ctx_fn = step_cfg.get("extract_context") or step_cfg.get("extractContext")
+    extracted_ctx: dict[str, Any] | None = None
+    if callable(extract_ctx_fn) and first_op.tool and first_op.clean_arguments is not None:
+        raw_ctx = extract_ctx_fn(first_op.tool, first_op.clean_arguments)
+        if isinstance(raw_ctx, dict):
+            extracted_ctx = raw_ctx
+
+    eff_amt = requested_amount_minor if requested_amount_minor is not None else (extracted_ctx or {}).get("amount_minor", (extracted_ctx or {}).get("amountMinor"))
+    eff_cur = requested_currency if requested_currency is not None else (extracted_ctx or {}).get("currency")
+    eff_cart = requested_cart_digest_sha256 if requested_cart_digest_sha256 is not None else (extracted_ctx or {}).get("cart_digest_sha256", (extracted_ctx or {}).get("cartDigestSha256"))
+    eff_args_hash = first_op.jcs_arguments_sha256 or requested_arguments_sha256
+
+    verify_hdrs = dict(hdrs)
+    lower_keys = {k.lower() for k in verify_hdrs}
+    if first_op.embedded_mandate_jwt and "agent-intent-mandate" not in lower_keys:
+        verify_hdrs["agent-intent-mandate"] = first_op.embedded_mandate_jwt
+
     last_ver = await bouncer.verify(
         url=url,
         method="POST",
-        headers=hdrs,
+        headers=verify_hdrs,
         body=raw_bytes,
         target_url=target_url,
         action=first_op.action,
@@ -309,7 +432,123 @@ async def verify_mcp_request(
         client_ip=client_ip,
         user_token=user_token,
         forward_authorization=forward_authorization,
+        requested_amount_minor=eff_amt,
+        requested_currency=eff_cur,
+        requested_cart_digest_sha256=eff_cart,
+        requested_arguments_sha256=eff_args_hash,
     )
+
+    if (
+        not last_ver.allowed
+        and step_up_active
+        and len(operations) == 1
+        and first_op.action == "tools/call"
+        and first_op.tool
+        and first_op.jcs_arguments_sha256
+        and last_ver.reason in ("intent_mandate_required", "principal_anchor_required")
+    ):
+        caller_key = (
+            (last_ver.caller_proof or {}).get("jwkThumbprint")
+            or (last_ver.oauth.sub if last_ver.oauth else None)
+            or (last_ver.provider or {}).get("id")
+            or client_ip
+            or "anon"
+        )
+        op_key = hashlib.sha256(
+            f"{caller_key}|{first_op.tool}|{first_op.jcs_arguments_sha256}".encode("utf-8")
+        ).hexdigest()
+
+        existing_pending = bouncer._get_pending_step_up(op_key)
+        if existing_pending is not None:
+            try:
+                polled = await bouncer.poll_step_up_approval(existing_pending["stepUpCode"], consume=False)
+                if polled.get("status") == "APPROVED" and isinstance(polled.get("mandateJwt"), str):
+                    up_hdrs = {**hdrs, "agent-intent-mandate": polled["mandateJwt"]}
+                    upgraded = await bouncer._verify_batch_op_internal(
+                        url=url,
+                        method="POST",
+                        headers=up_hdrs,
+                        body_present=len(raw_bytes) > 0,
+                        target_url=target_url,
+                        action=first_op.action,
+                        tool=first_op.tool,
+                        expected_tag=None,
+                        user_token=user_token,
+                        forward_authorization=forward_authorization,
+                        first_result=last_ver,
+                        requested_amount_minor=eff_amt,
+                        requested_currency=eff_cur,
+                        requested_cart_digest_sha256=eff_cart,
+                        requested_arguments_sha256=first_op.jcs_arguments_sha256,
+                    )
+                    if upgraded.allowed:
+                        bouncer._delete_pending_step_up(op_key)
+                        asyncio.create_task(
+                            _consume_step_up_quietly(bouncer, existing_pending["stepUpCode"])
+                        )
+                        return McpGuardResult(True, operations, upgraded, None)
+                elif polled.get("status") == "PENDING":
+                    return McpGuardResult(
+                        False,
+                        operations,
+                        last_ver,
+                        _build_step_up_challenge_mcp_response(
+                            json_rpc_id=first_op.json_rpc_id,
+                            tool=first_op.tool,
+                            step_up_code=existing_pending["stepUpCode"],
+                            approval_url=existing_pending["approvalUrl"],
+                            expires_at=existing_pending["expiresAt"],
+                            delivery=step_up_delivery,
+                            decision_id=last_ver.decision_id,
+                            powered_by_header=powered_by_header,
+                        ),
+                    )
+                else:
+                    bouncer._delete_pending_step_up(op_key)
+            except Exception:
+                pass
+
+        try:
+            p_eff = urlsplit(eff_url)
+            merch_origin = f"{p_eff.scheme}://{p_eff.netloc}"
+            created = await bouncer.create_step_up_approval(
+                tool=first_op.tool,
+                jcs_arguments_sha256=first_op.jcs_arguments_sha256,
+                action_summary=(extracted_ctx or {}).get("action_summary", (extracted_ctx or {}).get("actionSummary")),
+                amount_minor=str(eff_amt) if eff_amt is not None else None,
+                currency=eff_cur,
+                cart_digest_sha256=eff_cart,
+                merchant_origin=merch_origin,
+                verification=last_ver,
+                ttl_seconds=step_cfg.get("ttl_seconds", step_cfg.get("ttlSeconds")),
+            )
+            bouncer._set_pending_step_up(
+                op_key,
+                {
+                    "stepUpCode": created["stepUpCode"],
+                    "approvalUrl": created["approvalUrl"],
+                    "expiresAt": created["expiresAt"],
+                    "expiresAtMs": parse_iso_ms(created["expiresAt"]),
+                },
+            )
+            return McpGuardResult(
+                False,
+                operations,
+                last_ver,
+                _build_step_up_challenge_mcp_response(
+                    json_rpc_id=first_op.json_rpc_id,
+                    tool=first_op.tool,
+                    step_up_code=created["stepUpCode"],
+                    approval_url=created["approvalUrl"],
+                    expires_at=created["expiresAt"],
+                    delivery=step_up_delivery,
+                    decision_id=last_ver.decision_id,
+                    powered_by_header=powered_by_header,
+                ),
+            )
+        except Exception:
+            pass
+
     if not last_ver.allowed:
         return McpGuardResult(
             False,
@@ -328,7 +567,7 @@ async def verify_mcp_request(
         op_check = await bouncer._verify_batch_op_internal(
             url=url,
             method="POST",
-            headers=hdrs,
+            headers=verify_hdrs,
             body_present=len(raw_bytes) > 0,
             target_url=target_url,
             action=op.action,
@@ -337,6 +576,7 @@ async def verify_mcp_request(
             user_token=user_token,
             forward_authorization=forward_authorization,
             first_result=last_ver,
+            requested_arguments_sha256=op.jcs_arguments_sha256,
         )
         if not op_check.allowed:
             return McpGuardResult(
@@ -356,6 +596,13 @@ async def verify_mcp_request(
     return McpGuardResult(True, operations, last_ver, None)
 
 
+async def _consume_step_up_quietly(bouncer: AgentBouncer, code: str) -> None:
+    try:
+        await bouncer.poll_step_up_approval(code, consume=True)
+    except Exception:
+        pass
+
+
 def get_mcp_verification(request_or_scope: Any) -> VerificationResult | None:
     scope = getattr(request_or_scope, "scope", request_or_scope)
     if isinstance(scope, Mapping):
@@ -366,11 +613,6 @@ def get_mcp_verification(request_or_scope: Any) -> VerificationResult | None:
 
 
 class AgentBouncerMiddleware:
-    """
-    Pure zero-buffering ASGI middleware for FastMCP, FastAPI, and Starlette.
-    Verifies incoming MCP requests in memory and replays request body bytes without breaking SSE streams.
-    """
-
     def __init__(
         self,
         app: Callable[..., Any],
@@ -382,6 +624,8 @@ class AgentBouncerMiddleware:
         allow_batch: bool = True,
         handle_cors: bool = True,
         powered_by_header: bool = True,
+        enable_passkey_step_up: bool = False,
+        passkey_step_up_options: Mapping[str, Any] | None = None,
     ) -> None:
         self.app = app
         self.bouncer = bouncer
@@ -391,6 +635,8 @@ class AgentBouncerMiddleware:
         self._allow_batch = allow_batch
         self._handle_cors = handle_cors
         self._powered_by = powered_by_header
+        self._enable_step_up = enable_passkey_step_up
+        self._step_up_opts = dict(passkey_step_up_options) if passkey_step_up_options else None
 
     def _matches_path(self, path: str) -> bool:
         if "*" in self._paths:
@@ -464,6 +710,8 @@ class AgentBouncerMiddleware:
             allow_batch=self._allow_batch,
             client_ip=resolved_ip,
             powered_by_header=self._powered_by,
+            enable_passkey_step_up=self._enable_step_up,
+            passkey_step_up_options=self._step_up_opts,
         )
 
         if not guard.allowed and guard.denial_response is not None:

@@ -6,8 +6,9 @@ import math
 import re
 import time
 import uuid
+from collections import OrderedDict
 from typing import Any, Callable, Literal, Mapping, Sequence
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -16,6 +17,13 @@ from .digest import DigestBody, body_to_bytes, verify_raw_content_digest_header
 from .errors import AgentBouncerDeniedError
 from .http_signature import verify_http_signature
 from .jwk_crypto import now_iso_utc, parse_iso_ms
+from .mandates import (
+    IntentMandateLayer,
+    PrincipalAnchorLayer,
+    RunnerIdentityLayer,
+    ThreeLayerIdentityContext,
+    resolve_three_layer_identity,
+)
 from .oauth_and_passports import (
     AgentKitVerifier,
     create_acp_passport_verifier,
@@ -24,6 +32,7 @@ from .oauth_and_passports import (
     verify_local_oauth_token,
 )
 from .policy import evaluate_policy
+from .receipts import SignedAuditReceiptV2, create_audit_receipt_v2
 from .stores import (
     MemoryPolicySnapshotStore,
     MemoryRateLimitStore,
@@ -37,7 +46,7 @@ from .telemetry import TelemetryBuffer
 from .types import AccessDecision, CustomPassportVerifier, PolicyBundleSnapshot, VerificationResult
 from .ucp_resolver import UcpProfileResolver
 
-SDK_VERSION = "1.2.1"
+SDK_VERSION = "1.3.0"
 _COOKIE_ONLY_HEADERS = frozenset({"cookie", "set-cookie"})
 _BEARER_STRICT_RE = re.compile(r"^Bearer[ \t]+([^\s]+)$", re.IGNORECASE)
 _TIER2_SCHEMES = frozenset(
@@ -98,7 +107,6 @@ def _extract_bearer(raw_auth: str | None) -> str | None:
 
 
 def _collect_in_memory_sig_headers(headers: Mapping[str, str]) -> dict[str, str]:
-    """Preserve Authorization/X-API-Key for in-memory RFC 9421 verification (required by Google UCP sig-ucp)."""
     return {k: v for k, v in headers.items() if k.lower() not in _COOKIE_ONLY_HEADERS}
 
 
@@ -125,6 +133,10 @@ async def _verify_locally(
     tool: str | None,
     expected_tag: str | None,
     user_token: str | None,
+    requested_amount_minor: str | int | None = None,
+    requested_currency: str | None = None,
+    requested_cart_digest_sha256: str | None = None,
+    requested_arguments_sha256: str | None = None,
 ) -> VerificationResult:
     try:
         signature = await verify_http_signature(
@@ -175,7 +187,27 @@ async def _verify_locally(
     verified_passports = [p for p in passports if p.status == "verified"]
     verified_schemes = [p.scheme for p in verified_passports]
 
-    has_tier2 = (
+    identity_layers = resolve_three_layer_identity(
+        bundle=bundle,
+        signature=signature,
+        oauth=oauth,
+        verified_passports=verified_passports,
+        headers=headers,
+        url=url,
+        tool=tool,
+        requested_amount_minor=requested_amount_minor,
+        requested_currency=requested_currency,
+        requested_cart_digest_sha256=requested_cart_digest_sha256,
+        requested_arguments_sha256=requested_arguments_sha256,
+    )
+
+    combined_abuse = max(
+        int(provider.get("abuseScore", 0)) if provider else 0,
+        identity_layers.principal.principal_abuse_score,
+    )
+    allow_passport_upgrade = combined_abuse < 50 and not identity_layers.principal.sanctioned
+
+    has_tier2 = allow_passport_upgrade and (
         any(
             p.scheme in _TIER2_SCHEMES
             and (
@@ -189,17 +221,23 @@ async def _verify_locally(
         else any(p.scheme in _TIER2_SCHEMES for p in verified_passports)
     )
 
-    standalone = next(
-        (
-            p
-            for p in verified_passports
-            if p.scheme in _STANDALONE_SCHEMES
-            and (p.scheme != "agentbouncer_passport" or (p.claims or {}).get("popBound") is False)
-            and (p.scheme != "acp" or p.assertion_type == "ACP_MERCHANT_TOKEN")
-        ),
-        None,
+    standalone = (
+        next(
+            (
+                p
+                for p in verified_passports
+                if p.scheme in _STANDALONE_SCHEMES
+                and (p.scheme != "agentbouncer_passport" or (p.claims or {}).get("popBound") is False)
+                and (p.scheme != "acp" or p.assertion_type == "ACP_MERCHANT_TOKEN")
+            ),
+            None,
+        )
+        if allow_passport_upgrade
+        else None
     )
-    has_verified_acp_token = any(p.scheme == "acp" and p.assertion_type == "ACP_MERCHANT_TOKEN" for p in verified_passports)
+    has_verified_acp_token = allow_passport_upgrade and any(
+        p.scheme == "acp" and p.assertion_type == "ACP_MERCHANT_TOKEN" for p in verified_passports
+    )
     max_p_score = max((p.score if p.score is not None else 75 for p in verified_passports), default=0)
 
     eff_tier = (
@@ -207,14 +245,18 @@ async def _verify_locally(
         if provider
         else ("TIER_1" if has_verified_acp_token else ("TIER_2" if has_tier2 else "TIER_3"))
     )
-    eff_trust = max(provider["trustScore"], max(75, max_p_score) if has_tier2 else 0) if provider else max_p_score
+    eff_trust = (
+        (max(provider["trustScore"], max(75, max_p_score) if has_tier2 else 0) if allow_passport_upgrade else provider["trustScore"])
+        if provider
+        else (max_p_score if allow_passport_upgrade else 0)
+    )
     eff_sig_status = "valid" if (signature["status"] == "absent" and standalone is not None) else signature["status"]
 
     eff_sig_provider = (
-        {"id": provider["id"], "tier": eff_tier, "status": provider["status"], "trustScore": eff_trust, "abuseScore": provider["abuseScore"]}
+        {"id": provider["id"], "tier": eff_tier, "status": provider["status"], "trustScore": eff_trust, "abuseScore": combined_abuse}
         if provider
         else (
-            {"id": f"passport:{standalone.scheme}:{standalone.subject or 'verified'}", "tier": eff_tier, "status": "VERIFIED", "trustScore": eff_trust, "abuseScore": 0}
+            {"id": f"passport:{standalone.scheme}:{standalone.subject or 'verified'}", "tier": eff_tier, "status": "VERIFIED", "trustScore": eff_trust, "abuseScore": combined_abuse}
             if (eff_sig_status == "valid" and not project_key and standalone)
             else None
         )
@@ -229,6 +271,7 @@ async def _verify_locally(
             tool=tool,
             snapshot_fresh=snapshot_fresh,
             verified_passport_schemes=verified_schemes,
+            identity=identity_layers,
             signature={
                 "status": eff_sig_status,
                 "reason": signature.get("reason") if signature["status"] in ("invalid", "unavailable") else None,
@@ -251,6 +294,10 @@ async def _verify_locally(
         checks.update(signature.get("checks", {}))
     if passports:
         checks["passport"] = "invalid" if invalid_passport else ("verified" if verified_schemes else "presented")
+    if identity_layers.intent_mandate.present:
+        checks["mandate"] = (
+            "verified" if identity_layers.intent_mandate.constraint_check == "satisfied" else "invalid"
+        )
     checks["signature"] = (
         "valid"
         if sig_valid
@@ -291,15 +338,24 @@ async def _verify_locally(
     )
 
     detected_protocol = (
-        signature.get("protocol")
+        (signature.get("subProtocol") or signature.get("protocol"))
         if sig_valid
         else ("acp" if "acp" in verified_schemes else ("oauth" if oauth.authenticated else None))
     )
+
+    caller_proof = {
+        "signatureInput": signature.get("rawSignatureInput") if sig_valid else None,
+        "signatureSha256": signature.get("signatureSha256") if sig_valid else None,
+        "jwkThumbprint": signature.get("jwkThumbprint") if sig_valid else None,
+        "mandateTokenSha256": identity_layers.intent_mandate.mandate_token_sha256,
+    }
 
     return VerificationResult(
         decision_id=str(uuid.uuid4()),
         verified_at=now_iso_utc(),
         passports=passports,
+        identity_layers=identity_layers,
+        caller_proof=caller_proof,
         verified=(eff_sig_status == "valid") or oauth.authenticated,
         allowed=allowed,
         reason=None if allowed else decision.reason,
@@ -333,6 +389,9 @@ async def _verify_locally(
                 "tier": eff_tier,
                 "status": provider["status"],
                 "trusted": bool(provider["isTrusted"] or eff_tier == "TIER_2"),
+                "isMultiTenant": identity_layers.runner.is_multi_tenant_platform,
+                "sybilResistance": provider.get("sybilResistance"),
+                "domainAgeDays": provider.get("domainAgeDays"),
                 "trustScore": eff_trust,
                 "abuseScore": provider["abuseScore"],
                 "identityConfidence": provider["identityConfidence"],
@@ -384,8 +443,6 @@ async def _verify_locally(
 
 
 class AgentBouncer:
-    """In-process AgentBouncer policy, RFC 9421, Google UCP, OpenAI/Stripe ACP, OAuth 2.1, and DDoS verifier."""
-
     def __init__(
         self,
         *,
@@ -395,10 +452,12 @@ class AgentBouncer:
         control_plane_url: str = "https://app.agentbouncer.io",
         bundle_issuer: str | None = None,
         public_origin: str | None = None,
+        receipt_signing_jwk: Mapping[str, Any] | None = None,
         snapshot_store: PolicySnapshotStore | None = None,
         sync_mode: Literal["background", "request"] = "background",
         bootstrap_signed_bundle: str | None = None,
         sync_interval_ms: int = 30_000,
+        threat_delta_interval_ms: int = 15_000,
         max_offline_ms: int = 86_400_000,
         max_body_bytes: int = 1024 * 1024,
         telemetry: bool = False,
@@ -424,6 +483,7 @@ class AgentBouncer:
         self._project_id = project_id.strip()
         self._control_plane = cp
         self._public_origin = public_origin.rstrip("/") if public_origin else None
+        self._receipt_signing_jwk = dict(receipt_signing_jwk) if receipt_signing_jwk else None
         self._max_body_bytes = max_body_bytes
         self._sync_mode = sync_mode
         self._agent_kit_verifier = agent_kit_verifier
@@ -433,6 +493,7 @@ class AgentBouncer:
             self._rl_opts["store"] if (self._rl_opts and "store" in self._rl_opts) else MemoryRateLimitStore()
         )
         self._local_blocked_ips: dict[str, tuple[int, int, int]] = {}
+        self._pending_step_ups: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._external_http = http_client is not None
         self._http = http_client or httpx.AsyncClient(follow_redirects=False, timeout=8.0)
         self._closed = False
@@ -465,6 +526,8 @@ class AgentBouncer:
             project_id=self._project_id,
             bundle_issuer=bundle_issuer or cp,
             bundle_url=f"{cp}/api/v1/policy-bundle",
+            threat_delta_url=f"{cp}/api/v1/threats/delta",
+            threat_delta_interval_ms=threat_delta_interval_ms,
             trusted_bundle_public_keys=trusted_bundle_public_keys,
             snapshot_store=snapshot_store or MemoryPolicySnapshotStore(),
             sync_mode=sync_mode,
@@ -507,6 +570,202 @@ class AgentBouncer:
 
     async def refresh_policies(self) -> None:
         await self._bundle_manager.refresh()
+
+    async def refresh_threat_delta(self) -> None:
+        await self._bundle_manager.refresh_threat_delta()
+
+    async def flush_telemetry(self) -> None:
+        if self._closed:
+            raise RuntimeError("agentbouncer_closed")
+        if self._telemetry is not None:
+            await self._telemetry.flush_buffered()
+
+    def _get_pending_step_up(self, operation_key: str) -> dict[str, Any] | None:
+        entry = self._pending_step_ups.get(operation_key)
+        if entry is None:
+            return None
+        if int(entry["expiresAtMs"]) <= int(time.time() * 1000):
+            self._pending_step_ups.pop(operation_key, None)
+            return None
+        return entry
+
+    def _set_pending_step_up(self, operation_key: str, entry: dict[str, Any]) -> None:
+        if len(self._pending_step_ups) >= 10_000:
+            now_ms = int(time.time() * 1000)
+            expired = [k for k, v in self._pending_step_ups.items() if int(v["expiresAtMs"]) <= now_ms]
+            for k in expired:
+                self._pending_step_ups.pop(k, None)
+            while len(self._pending_step_ups) >= 10_000:
+                self._pending_step_ups.popitem(last=False)
+        self._pending_step_ups[operation_key] = entry
+
+    def _delete_pending_step_up(self, operation_key: str) -> None:
+        self._pending_step_ups.pop(operation_key, None)
+
+    async def create_step_up_approval(
+        self,
+        *,
+        tool: str,
+        jcs_arguments_sha256: str,
+        action_summary: str | None = None,
+        amount_minor: str | int | None = None,
+        currency: str | None = None,
+        cart_digest_sha256: str | None = None,
+        merchant_origin: str | None = None,
+        verification: VerificationResult | None = None,
+        ttl_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        if self._closed:
+            raise RuntimeError("agentbouncer_closed")
+        v = verification
+        layers: ThreeLayerIdentityContext | None = (
+            v.identity_layers if (v and isinstance(v.identity_layers, ThreeLayerIdentityContext)) else None
+        )
+        payload: dict[str, Any] = {
+            "tool": tool,
+            "jcsArgumentsSha256": jcs_arguments_sha256,
+            "actionSummary": action_summary,
+            "amountMinor": str(amount_minor) if amount_minor is not None else None,
+            "currency": currency,
+            "cartDigestSha256": cart_digest_sha256,
+            "merchantOrigin": merchant_origin or self._public_origin,
+            "runnerSignatureAgent": (
+                layers.runner.signature_agent
+                if layers
+                else ((v.agent or {}).get("signatureAgent") if v else None)
+            ),
+            "runnerKeyId": (
+                layers.runner.key_id
+                if layers
+                else ((v.agent or {}).get("keyid") if v else None)
+            ),
+            "runnerJwkThumbprint": (
+                layers.runner.jwk_thumbprint
+                if layers
+                else ((v.caller_proof or {}).get("jwkThumbprint") if v else None)
+            ),
+            "ttlSeconds": ttl_seconds,
+        }
+        res = await self._http.post(
+            f"{self._control_plane}/api/v1/step-up/create",
+            json=payload,
+            headers={
+                "accept": "application/json",
+                "authorization": f"Bearer {self._api_key}",
+                "user-agent": f"agentbouncer-sdk-python/{SDK_VERSION}",
+            },
+        )
+        body = res.json() if res.headers.get("content-type", "").startswith("application/json") else {}
+        if (
+            res.status_code != 200
+            or not isinstance(body, dict)
+            or not body.get("ok")
+            or not body.get("stepUpCode")
+            or not body.get("approvalUrl")
+        ):
+            err = body.get("error") if isinstance(body, dict) else None
+            raise RuntimeError(err or f"step_up_create_failed:{res.status_code}")
+        return body
+
+    async def poll_step_up_approval(
+        self,
+        step_up_code: str,
+        *,
+        consume: bool = False,
+    ) -> dict[str, Any]:
+        if self._closed:
+            raise RuntimeError("agentbouncer_closed")
+        qs = "?consume=1" if consume else ""
+        res = await self._http.get(
+            f"{self._control_plane}/api/v1/step-up/{quote(step_up_code, safe='')}/status{qs}",
+            headers={
+                "accept": "application/json",
+                "authorization": f"Bearer {self._api_key}",
+                "user-agent": f"agentbouncer-sdk-python/{SDK_VERSION}",
+            },
+        )
+        body = res.json() if res.headers.get("content-type", "").startswith("application/json") else {}
+        if res.status_code != 200 or not isinstance(body, dict) or not body.get("ok"):
+            err = body.get("error") if isinstance(body, dict) else None
+            raise RuntimeError(err or f"step_up_poll_failed:{res.status_code}")
+        return body
+
+    def create_audit_receipt(
+        self,
+        *,
+        verification: VerificationResult,
+        tool: str,
+        arguments_payload: Any,
+        mcp_method: str = "tools/call",
+        idempotency_key: str | None = None,
+        merchant_origin: str | None = None,
+        signing_private_jwk: Mapping[str, Any] | None = None,
+    ) -> SignedAuditReceiptV2:
+        v = verification
+        req = v.request or {}
+        prov = v.provider or {}
+        ag = v.agent or {}
+        cp_proof = v.caller_proof or {}
+        snap = v.snapshot or {}
+
+        if isinstance(v.identity_layers, ThreeLayerIdentityContext):
+            layers = v.identity_layers
+        else:
+            layers = ThreeLayerIdentityContext(
+                runner=RunnerIdentityLayer(
+                    kind="unverified",
+                    runner_id=prov.get("id"),
+                    slug=prov.get("slug"),
+                    signature_agent=ag.get("signatureAgent"),
+                    key_id=ag.get("keyid"),
+                    jwk_thumbprint=cp_proof.get("jwkThumbprint"),
+                    protocol=req.get("protocol"),
+                    is_multi_tenant_platform=bool(prov.get("isMultiTenant")),
+                    runner_tier="UNVERIFIED",
+                    security_posture=0,
+                ),
+                principal=PrincipalAnchorLayer(
+                    kind="anonymous",
+                    anchor_id=None,
+                    issuer=None,
+                    subject=None,
+                    domain_age_days=None,
+                    sybil_resistance="NONE",
+                    principal_trust_score=0,
+                    principal_abuse_score=0,
+                    sanctioned=False,
+                ),
+                intent_mandate=IntentMandateLayer(
+                    present=False,
+                    verified=False,
+                    kind=None,
+                    mandate_id=None,
+                    mandate_token_sha256=None,
+                    pop_bound_to_runner=False,
+                    constraints=None,
+                    constraint_check="not_applicable",
+                    violation_reason=None,
+                ),
+            )
+
+        return create_audit_receipt_v2(
+            decision_id=v.decision_id,
+            issued_at=v.verified_at,
+            merchant_origin=merchant_origin or self._public_origin,
+            protocol=str(req.get("protocol") or "unverified"),
+            mcp_method=mcp_method,
+            tool=tool,
+            idempotency_key=idempotency_key,
+            arguments_payload=arguments_payload,
+            content_digest=req.get("contentDigest"),
+            content_digest_covered=bool(req.get("contentDigestCovered", False)),
+            identity_layers=layers,
+            caller_signature_input=cp_proof.get("signatureInput"),
+            caller_signature_sha256=cp_proof.get("signatureSha256"),
+            bundle_id=snap.get("bundleId"),
+            bundle_sha256=snap.get("bundleSha256"),
+            signing_private_jwk=signing_private_jwk or self._receipt_signing_jwk,
+        )
 
     def _resolve_oauth_user_token(self, raw_bearer: str | None, lower_hdrs: Mapping[str, str]) -> str | None:
         if not raw_bearer:
@@ -660,6 +919,10 @@ class AgentBouncer:
         client_ip: str | None = None,
         user_token: str | None = None,
         forward_authorization: bool = True,
+        requested_amount_minor: str | int | None = None,
+        requested_currency: str | None = None,
+        requested_cart_digest_sha256: str | None = None,
+        requested_arguments_sha256: str | None = None,
     ) -> VerificationResult:
         if self._closed:
             raise RuntimeError("agentbouncer_closed")
@@ -696,6 +959,7 @@ class AgentBouncer:
         window_ms = (self._rl_opts or {}).get("window_ms") or (ddos_cfg.get("windowSeconds", 60) * 1000)
         anon_limit = (self._rl_opts or {}).get("max_requests_per_ip") or ddos_cfg.get("maxRequestsPerIp", 60)
         ceil_limit = max(anon_limit, (self._rl_opts or {}).get("verified_max_requests_per_ip") or ddos_cfg.get("verifiedMaxRequestsPerIp", 300))
+        principal_limit = (self._rl_opts or {}).get("max_requests_per_principal")
         auto_block_min = ddos_cfg.get("autoBlockMinutes", 0)
         blocked_ips: list[str] = ddos_cfg.get("blockedIps", [])
 
@@ -799,7 +1063,31 @@ class AgentBouncer:
             tool=tool,
             expected_tag=expected_tag,
             user_token=resolved_token,
+            requested_amount_minor=requested_amount_minor,
+            requested_currency=requested_currency,
+            requested_cart_digest_sha256=requested_cart_digest_sha256,
+            requested_arguments_sha256=requested_arguments_sha256,
         )
+
+        if ddos_enabled and isinstance(principal_limit, int) and principal_limit > 0 and result.verified:
+            layers: ThreeLayerIdentityContext | None = (
+                result.identity_layers if isinstance(result.identity_layers, ThreeLayerIdentityContext) else None
+            )
+            anc_id = layers.principal.anchor_id if layers else None
+            is_mt = layers.runner.is_multi_tenant_platform if layers else False
+            prin_bucket = (
+                f"prin:{anc_id}"
+                if anc_id
+                else (f"anon_cloud:{(layers.runner.slug if layers else None) or 'cloud'}:{eff_ip or 'shared'}" if is_mt else None)
+            )
+            if prin_bucket:
+                prin_rl = await self._rate_limit_store.consume(prin_bucket, principal_limit, window_ms)
+                if not prin_rl.allowed:
+                    result.allowed = False
+                    result.reason = "rate_limit_exceeded"
+                    result.retry_after_seconds = prin_rl.retry_after_seconds
+                    result.checks = {**result.checks, "rateLimit": "exceeded", "policy": "blocked"}
+                    return fin(result)
 
         is_tier1_green_corridor = result.verified and (result.provider or {}).get("tier") == "TIER_1"
 
@@ -839,6 +1127,10 @@ class AgentBouncer:
         user_token: str | None,
         forward_authorization: bool,
         first_result: VerificationResult,
+        requested_amount_minor: str | int | None = None,
+        requested_currency: str | None = None,
+        requested_cart_digest_sha256: str | None = None,
+        requested_arguments_sha256: str | None = None,
     ) -> VerificationResult:
         if self._closed:
             raise RuntimeError("agentbouncer_closed")
@@ -891,7 +1183,36 @@ class AgentBouncer:
             tool=tool,
             expected_tag=expected_tag,
             user_token=resolved_token,
+            requested_amount_minor=requested_amount_minor,
+            requested_currency=requested_currency,
+            requested_cart_digest_sha256=requested_cart_digest_sha256,
+            requested_arguments_sha256=requested_arguments_sha256,
         )
+
+        ddos_cfg = bundle["project"].get("ddos") or {}
+        ddos_enabled = True if self._rl_opts is not None else bool(ddos_cfg.get("enabled", False))
+        principal_limit = (self._rl_opts or {}).get("max_requests_per_principal")
+        window_ms = (self._rl_opts or {}).get("window_ms") or (ddos_cfg.get("windowSeconds", 60) * 1000)
+
+        if ddos_enabled and isinstance(principal_limit, int) and principal_limit > 0 and result.verified:
+            layers: ThreeLayerIdentityContext | None = (
+                result.identity_layers if isinstance(result.identity_layers, ThreeLayerIdentityContext) else None
+            )
+            anc_id = layers.principal.anchor_id if layers else None
+            is_mt = layers.runner.is_multi_tenant_platform if layers else False
+            prin_bucket = (
+                f"prin:{anc_id}"
+                if anc_id
+                else (f"anon_cloud:{(layers.runner.slug if layers else None) or 'cloud'}:batch" if is_mt else None)
+            )
+            if prin_bucket:
+                prin_rl = await self._rate_limit_store.consume(prin_bucket, principal_limit, window_ms)
+                if not prin_rl.allowed:
+                    result.allowed = False
+                    result.reason = "rate_limit_exceeded"
+                    result.retry_after_seconds = prin_rl.retry_after_seconds
+                    result.checks = {**result.checks, "rateLimit": "exceeded", "policy": "blocked"}
+
         return self._finalize(
             result,
             policy_mode=bundle["project"]["policyMode"],
@@ -928,16 +1249,21 @@ class AgentBouncer:
         v = verification
         passports = v.passports if v else []
         primary_p = next((p for p in passports if p.status == "verified"), passports[0] if passports else None)
-        payload = {
+        layers: ThreeLayerIdentityContext | None = (
+            v.identity_layers if (v and isinstance(v.identity_layers, ThreeLayerIdentityContext)) else None
+        )
+        payload: dict[str, Any] = {
             "decisionId": decision_id or (v.decision_id if v else None),
             "providerId": provider_id or ((v.provider or {}).get("id") if v else None),
             "providerSlug": provider_slug or (((v.provider or {}).get("slug") or (v.agent or {}).get("providerSlug")) if v else None),
+            "principalAnchorId": layers.principal.anchor_id if layers else None,
             "userId": user_id or ((v.oauth.sub if v and v.oauth else None) or (primary_p.human_id if primary_p else None)),
             "signal": signal,
             "rating": rating,
             "action": action or ((v.request or {}).get("action") if v else None),
             "tool": tool or ((v.request or {}).get("tool") if v else None),
             "reason": reason,
+            "callerProof": v.caller_proof if (v and v.caller_proof) else None,
             "passport": (
                 {
                     "scheme": primary_p.scheme,
@@ -959,6 +1285,73 @@ class AgentBouncer:
         body = res.json()
         if res.status_code != 200 or not body.get("ok"):
             raise RuntimeError(body.get("error") or f"feedback_failed:{res.status_code}")
+        return body
+
+    async def report_threat_signal(
+        self,
+        *,
+        category: str,
+        severity: str = "high",
+        verification: VerificationResult | None = None,
+        receipt_jws: str | None = None,
+        receipt_id: str | None = None,
+        target_signature_agent: str | None = None,
+        target_key_id: str | None = None,
+        target_principal_anchor_id: str | None = None,
+        target_mandate_id: str | None = None,
+        tool: str | None = None,
+        reason: str | None = None,
+        http_proof: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if self._closed:
+            raise RuntimeError("agentbouncer_closed")
+        v = verification
+        layers: ThreeLayerIdentityContext | None = (
+            v.identity_layers if (v and isinstance(v.identity_layers, ThreeLayerIdentityContext)) else None
+        )
+        payload: dict[str, Any] = {
+            "category": category,
+            "severity": severity,
+            "decisionId": v.decision_id if v else None,
+            "receiptId": receipt_id,
+            "receiptJws": receipt_jws,
+            "providerId": (v.provider or {}).get("id") if v else None,
+            "targetSignatureAgent": (
+                target_signature_agent
+                or (layers.runner.signature_agent if layers else None)
+                or ((v.agent or {}).get("signatureAgent") if v else None)
+            ),
+            "targetKeyId": (
+                target_key_id
+                or (layers.runner.key_id if layers else None)
+                or ((v.agent or {}).get("keyid") if v else None)
+            ),
+            "targetPrincipalAnchorId": (
+                target_principal_anchor_id
+                or (layers.principal.anchor_id if layers else None)
+            ),
+            "targetMandateId": (
+                target_mandate_id
+                or (layers.intent_mandate.mandate_id if layers else None)
+            ),
+            "tool": tool or ((v.request or {}).get("tool") if v else None),
+            "reason": reason,
+            "callerProof": v.caller_proof if (v and v.caller_proof) else None,
+            "httpProof": dict(http_proof) if http_proof else None,
+        }
+        res = await self._http.post(
+            f"{self._control_plane}/api/v1/threats/report",
+            json=payload,
+            headers={
+                "accept": "application/json",
+                "authorization": f"Bearer {self._api_key}",
+                "user-agent": f"agentbouncer-sdk-python/{SDK_VERSION}",
+            },
+        )
+        body = res.json() if res.headers.get("content-type", "").startswith("application/json") else {}
+        if res.status_code != 200 or not isinstance(body, dict) or not body.get("ok"):
+            err = body.get("error") if isinstance(body, dict) else None
+            raise RuntimeError(err or f"threat_report_failed:{res.status_code}")
         return body
 
     async def aclose(self) -> None:

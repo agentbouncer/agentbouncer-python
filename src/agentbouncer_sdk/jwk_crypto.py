@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Sequence
 
@@ -49,8 +50,36 @@ def now_iso_utc() -> str:
     return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
 
 
+def canonicalize_jcs(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return "0" if value == 0 else str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("non_finite_jcs_number")
+        if value == 0.0:
+            return "0"
+        if value.is_integer() and abs(value) < 1e21:
+            return str(int(value))
+        return json.dumps(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(canonicalize_jcs(item) for item in value) + "]"
+    if isinstance(value, Mapping):
+        sorted_items = sorted(value.items(), key=lambda kv: str(kv[0]).encode("utf-16-be"))
+        inner = ",".join(
+            f"{json.dumps(str(k), ensure_ascii=False)}:{canonicalize_jcs(v)}"
+            for k, v in sorted_items
+        )
+        return "{" + inner + "}"
+    raise TypeError(f"Unsupported type for RFC 8785 JCS canonicalization: {type(value)!r}")
+
+
 def compute_jwk_thumbprint(jwk: Mapping[str, Any]) -> str:
-    """Compute an RFC 7638 SHA-256 JWK thumbprint."""
     kty = jwk.get("kty")
     if kty == "OKP":
         members = {"crv": jwk["crv"], "kty": "OKP", "x": jwk["x"]}
@@ -66,7 +95,6 @@ def compute_jwk_thumbprint(jwk: Mapping[str, Any]) -> str:
 
 
 def generate_ed25519_jwk_pair(kid: str | None = None) -> tuple[dict[str, str], dict[str, str]]:
-    """Generate a fresh (private_jwk, public_jwk) Ed25519 keypair."""
     priv = ed25519.Ed25519PrivateKey.generate()
     d = b64url_encode(priv.private_bytes_raw())
     x = b64url_encode(priv.public_key().public_bytes_raw())
@@ -78,7 +106,6 @@ def generate_ed25519_jwk_pair(kid: str | None = None) -> tuple[dict[str, str], d
 
 
 def generate_es256_jwk_pair(kid: str | None = None) -> tuple[dict[str, str], dict[str, str]]:
-    """Generate a fresh (private_jwk, public_jwk) ECDSA P-256 (ES256) keypair for Google UCP."""
     priv = ec.generate_private_key(ec.SECP256R1())
     nums = priv.private_numbers()
     pub_nums = nums.public_numbers
@@ -100,7 +127,6 @@ def generate_es256_jwk_pair(kid: str | None = None) -> tuple[dict[str, str], dic
 
 
 def load_private_jwk_signer(jwk: Mapping[str, Any]) -> tuple[str, Callable[[bytes], bytes]]:
-    """Return (rfc9421_alg_name, sign_fn) from a private JWK."""
     kty = jwk.get("kty")
     alg = jwk.get("alg")
 

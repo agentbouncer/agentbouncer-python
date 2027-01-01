@@ -3,13 +3,22 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import re
 import time
-from typing import Any, Mapping
+from datetime import datetime, timezone
+from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 
-from .contracts import canonical_signature_agent
-from .jwk_crypto import load_public_jwk_verifier, parse_iso_ms
+from .bundle_index import CompiledBundleIndex, get_compiled_bundle_index, normalize_canonical_agent_url
+from .contracts import validate_public_jwk
+from .jwk_crypto import (
+    compute_jwk_thumbprint,
+    decode_unverified_jwt,
+    load_public_jwk_verifier,
+    parse_iso_ms,
+    verify_compact_jws_with_jwks,
+)
 from .signer import derive_rfc9421_components, sf_string
 from .stores import ReplayStore
 from .ucp_resolver import (
@@ -19,42 +28,32 @@ from .ucp_resolver import (
     parse_ucp_agent_header,
 )
 
-MAX_WINDOW_SECONDS = 300
+DEFAULT_MAX_WINDOW_SECONDS = 300
+VISA_TAP_MAX_WINDOW_SECONDS = 480
 CLOCK_SKEW_SECONDS = 30
 MAX_CANDIDATE_SIGNATURES = 5
-SUPPORTED_WBA_TAGS = frozenset({"web-bot-auth"})
+
+SUPPORTED_WBA_TAGS = frozenset({"web-bot-auth", "wimse-http-sig", "aauth"})
+SUPPORTED_PAYMENT_AGENT_TAGS = frozenset({"agent-browser-auth", "agent-payer-auth", "agent-pay-auth"})
 SUPPORTED_UCP_TAGS = frozenset({"ucp-rest-request", "ucp", "ucp-webhook", "ucp-order-webhook"})
-WELL_KNOWN_DIR_SUFFIX = "/.well-known/http-message-signatures-directory"
-WELL_KNOWN_UCP_SUFFIXES = ("/.well-known/ucp.json", "/.well-known/ucp")
+
+FORBIDDEN_STATELESS_PASSPORT_TYPS = frozenset(
+    {
+        "agent-intent-mandate+jwt",
+        "verifiable-intent+jwt",
+        "verifiable-intent+sd-jwt",
+        "txn-token+jwt",
+        "transaction-token+jwt",
+        "secevent+jwt",
+        "agentbouncer-policy-bundle+jws",
+        "agentbouncer-threat-delta+jws",
+        "agentbouncer-receipt+jws",
+    }
+)
 
 _DICT_MEMBER_RE = re.compile(r'^([a-zA-Z0-9_.*-]+)=\s*("(?:[^"\\]|\\.)*")(?:\s*;.*)?$')
 _LABEL_PREFIX_RE = re.compile(r"^([a-z_*][a-z0-9_.*-]*)\s*=\s*\(")
 _BYTE_SEQ_RE = re.compile(r"^([a-z_*][a-z0-9_.*-]*)\s*=\s*:([A-Za-z0-9+/=]+):\s*$")
-
-
-def _normalize_signature_agent(raw_val: str | None) -> str | None:
-    if not raw_val:
-        return None
-    raw = raw_val.strip()
-    m = _DICT_MEMBER_RE.match(raw)
-    if m:
-        raw = m.group(2)
-    try:
-        canonical = canonical_signature_agent(raw)
-        lower = canonical.lower()
-        if lower.endswith(WELL_KNOWN_DIR_SUFFIX):
-            canonical = canonical[: -len(WELL_KNOWN_DIR_SUFFIX)] or canonical
-        else:
-            for sfx in WELL_KNOWN_UCP_SUFFIXES:
-                if lower.endswith(sfx):
-                    canonical = canonical[: -len(sfx)] or canonical
-                    break
-        parsed = urlsplit(canonical)
-        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
-            return None
-        return canonical
-    except Exception:
-        return None
 
 
 def _split_top_level_dict_members(raw_header: str) -> list[str]:
@@ -215,6 +214,7 @@ def _parse_single_signature_input_member(raw_member: str) -> dict[str, Any] | No
 
     keyid = params_map.get("keyid")
     raw_tag = params_map.get("tag")
+    raw_nonce = params_map.get("nonce")
     created = params_map.get("created")
     raw_expires = params_map.get("expires")
 
@@ -222,6 +222,7 @@ def _parse_single_signature_input_member(raw_member: str) -> dict[str, Any] | No
         not isinstance(keyid, str)
         or not keyid
         or (raw_tag is not None and not isinstance(raw_tag, str))
+        or (raw_nonce is not None and (not isinstance(raw_nonce, str) or len(raw_nonce) > 256))
         or not isinstance(created, int)
         or created < 0
         or (raw_expires is not None and (not isinstance(raw_expires, int) or raw_expires <= created))
@@ -242,6 +243,7 @@ def _parse_single_signature_input_member(raw_member: str) -> dict[str, Any] | No
         "keyid": keyid,
         "tag": raw_tag if isinstance(raw_tag, str) else None,
         "alg": params_map.get("alg") if isinstance(params_map.get("alg"), str) else None,
+        "nonce": raw_nonce.strip() if isinstance(raw_nonce, str) and raw_nonce.strip() else None,
         "created": created,
         "expires": raw_expires if isinstance(raw_expires, int) else None,
         "components": components,
@@ -265,6 +267,189 @@ def _parse_signature_bytes_dict(raw_signature: str) -> dict[str, bytes]:
     return out
 
 
+def _signature_digest(principal_id: str, sig_bytes: bytes, nonce: str | None) -> str:
+    h = hashlib.sha256()
+    h.update(principal_id.encode("utf-8"))
+    h.update(b"\0")
+    h.update(sig_bytes)
+    if nonce:
+        h.update(b"\0")
+        h.update(nonce.encode("utf-8"))
+    return h.hexdigest()
+
+
+def _try_resolve_stateless_passport_key(
+    *,
+    lower_headers: Mapping[str, str],
+    compiled_index: CompiledBundleIndex,
+    expected_agent: str,
+    required_kid: str,
+    expected_host: str,
+) -> tuple[dict[str, Any], dict[str, Any], str] | None:
+    raw_passport = lower_headers.get("agent-passport") or lower_headers.get("sec-agent-passport")
+    if not raw_passport:
+        return None
+    token = re.sub(r"^Bearer\s+", "", raw_passport.strip(), flags=re.IGNORECASE)
+    if not token or len(token) > 16_384:
+        return None
+
+    try:
+        hdr, unv_payload = decode_unverified_jwt(token)
+        raw_typ = hdr.get("typ")
+        norm_typ = raw_typ.strip().lower().removeprefix("application/") if isinstance(raw_typ, str) else None
+        if norm_typ and norm_typ in FORBIDDEN_STATELESS_PASSPORT_TYPS:
+            return None
+        issuer_name = unv_payload.get("iss")
+        if not isinstance(issuer_name, str) or not issuer_name:
+            return None
+        if isinstance(unv_payload.get("constraints"), dict) and unv_payload.get("passport_scheme") is None:
+            return None
+    except Exception:
+        return None
+
+    trusted = compiled_index.get_passport_issuer(issuer_name)
+    now_ms = int(time.time() * 1000)
+    if not trusted or parse_iso_ms(trusted["keysValidUntil"]) <= now_ms:
+        return None
+
+    try:
+        _, payload_bytes = verify_compact_jws_with_jwks(token, trusted["jwks"]["keys"], trusted["algorithms"])
+        payload = json.loads(payload_bytes.decode("utf-8"))
+        now_sec = time.time()
+        exp = payload.get("exp")
+        nbf = payload.get("nbf")
+        sub = payload.get("sub")
+        if (
+            payload.get("iss") != trusted["issuer"]
+            or not isinstance(exp, (int, float))
+            or exp < now_sec - 30
+            or (isinstance(nbf, (int, float)) and nbf > now_sec + 30)
+            or not isinstance(sub, str)
+            or not sub
+        ):
+            return None
+
+        aud = payload.get("aud")
+        if aud is not None:
+            auds = aud if isinstance(aud, list) else [aud]
+            ok_aud = any(
+                isinstance(a, str) and (a == "*" or a.lower() == expected_host or a.lower() == f"https://{expected_host}")
+                for a in auds
+            )
+            if not ok_aud:
+                return None
+
+        raw_sig_agent = payload.get("sig_agent")
+        if isinstance(raw_sig_agent, str):
+            norm_p_agent = normalize_canonical_agent_url(raw_sig_agent)
+            if not norm_p_agent or norm_p_agent != expected_agent:
+                return None
+
+        cnf = payload.get("cnf")
+        if not isinstance(cnf, dict) or not isinstance(cnf.get("jwk"), Mapping):
+            return None
+
+        parsed_jwk = validate_public_jwk(cnf["jwk"])
+        thumbprint = compute_jwk_thumbprint(parsed_jwk)
+        raw_cnf_kid = parsed_jwk.get("kid")
+        cnf_kid = raw_cnf_kid.strip() if isinstance(raw_cnf_kid, str) and raw_cnf_kid.strip() else thumbprint
+
+        if cnf_kid != required_kid and thumbprint != required_kid:
+            return None
+        if isinstance(cnf.get("jkt"), str) and cnf["jkt"] != thumbprint:
+            return None
+
+        schemes = trusted.get("schemes") or []
+        if not schemes:
+            return None
+        fallback_scheme = schemes[0]
+
+        anchor_id = payload.get("anchor_id") if isinstance(payload.get("anchor_id"), str) else None
+        sanction = compiled_index.get_principal_sanction(anchor_id)
+        is_blocked_sanction = sanction is not None and sanction["action"] == "BLOCK"
+
+        raw_score_val = payload.get("score")
+        raw_score = (
+            max(0, min(100, round(raw_score_val)))
+            if isinstance(raw_score_val, (int, float)) and not isinstance(raw_score_val, bool)
+            else 75
+        )
+        raw_abuse_val = payload.get("abuse_score")
+        raw_abuse = (
+            int(sanction["abuseScore"])
+            if sanction is not None
+            else (int(raw_abuse_val) if isinstance(raw_abuse_val, int) and not isinstance(raw_abuse_val, bool) else 0)
+        )
+        p_tier = payload.get("tier")
+        raw_tier = (
+            p_tier
+            if p_tier in ("TIER_1", "TIER_2", "TIER_3")
+            else ("TIER_2" if raw_score >= 70 else "TIER_3")
+        )
+        p_sybil = payload.get("sybil_resistance")
+        sybil = (
+            p_sybil
+            if p_sybil in ("HIGH", "MEDIUM", "LOW")
+            else ("MEDIUM" if raw_tier == "TIER_2" else "LOW")
+        )
+        p_scheme = payload.get("passport_scheme")
+        scheme = p_scheme if isinstance(p_scheme, str) and p_scheme in schemes else fallback_scheme
+
+        slug_clean = re.sub(r"[^a-z0-9-]+", "-", re.sub(r"^provider:", "", sub), flags=re.IGNORECASE).lower()[:120]
+        slug = slug_clean.strip("-") or "stateless-agent"
+        dt_exp = datetime.fromtimestamp(float(exp), tz=timezone.utc)
+        exp_iso = dt_exp.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt_exp.microsecond // 1000:03d}Z"
+
+        raw_dom_age = payload.get("domain_age_days")
+        dom_age = max(0, int(raw_dom_age)) if isinstance(raw_dom_age, (int, float)) and not isinstance(raw_dom_age, bool) else None
+
+        provider_obj: dict[str, Any] = {
+            "id": f"stateless:{sub}"[:200],
+            "slug": slug,
+            "name": payload["agent_name"][:200] if isinstance(payload.get("agent_name"), str) else slug,
+            "kind": "STATELESS_PASSPORT_AGENT",
+            "tier": "UNKNOWN" if sanction is not None else raw_tier,
+            "status": "BANNED" if is_blocked_sanction else ("SUSPENDED" if sanction is not None else "VERIFIED"),
+            "isTrusted": sanction is None and raw_tier in ("TIER_1", "TIER_2"),
+            "isMultiTenant": payload.get("is_multi_tenant") is True,
+            "sybilResistance": sybil,
+            "domainAgeDays": dom_age,
+            "trustScore": 0 if sanction is not None else raw_score,
+            "abuseScore": raw_abuse,
+            "identityConfidence": raw_score,
+            "securityPosture": 80,
+            "signatureAgent": expected_agent,
+            "keys": [
+                {
+                    "kid": required_kid,
+                    "jwk": parsed_jwk,
+                    "alg": parsed_jwk.get("alg") or ("EdDSA" if parsed_jwk.get("kty") == "OKP" else "ES256"),
+                    "notBefore": None,
+                    "expiresAt": exp_iso,
+                }
+            ],
+            "passports": [
+                {
+                    "scheme": scheme,
+                    "assertionType": "STATELESS_CNF_JWK_PASSPORT",
+                    "issuer": trusted["issuer"],
+                    "status": "SUSPENDED" if sanction is not None else "ACTIVE",
+                    "subject": sub,
+                    "humanId": payload["human_id"] if isinstance(payload.get("human_id"), str) else None,
+                    "score": 0 if sanction is not None else raw_score,
+                    "expiresAt": exp_iso,
+                    "claims": {
+                        "popBound": True,
+                        **({"anchorId": anchor_id} if anchor_id else {}),
+                    },
+                }
+            ],
+        }
+        return (provider_obj, parsed_jwk, thumbprint)
+    except Exception:
+        return None
+
+
 async def verify_http_signature(
     *,
     bundle: dict[str, Any],
@@ -277,16 +462,17 @@ async def verify_http_signature(
     replay_store: ReplayStore,
     ucp_resolver: UcpProfileResolver | None = None,
 ) -> dict[str, Any]:
+    compiled_index = get_compiled_bundle_index(bundle)
     lower_headers = {k.lower(): v for k, v in headers.items()}
     raw_sig = lower_headers.get("signature")
     raw_sig_input = lower_headers.get("signature-input")
     raw_sig_agent = lower_headers.get("signature-agent")
     raw_ucp_agent = lower_headers.get("ucp-agent")
 
-    wba_agent = _normalize_signature_agent(raw_sig_agent)
+    wba_agent = normalize_canonical_agent_url(raw_sig_agent)
     ucp_profile_url = parse_ucp_agent_header(raw_ucp_agent)
     ucp_origin = canonical_ucp_origin(ucp_profile_url) if ucp_profile_url else None
-    ucp_norm_agent = _normalize_signature_agent(ucp_profile_url) if ucp_profile_url else None
+    ucp_norm_agent = normalize_canonical_agent_url(ucp_profile_url) if ucp_profile_url else None
     upper_method = (method or "GET").upper()
 
     if not raw_sig and not raw_sig_input:
@@ -335,7 +521,7 @@ async def verify_http_signature(
         outcome = await _verify_single_entry(
             entry=entry,
             sig_bytes=sig_bytes_map.get(entry["label"]),
-            bundle=bundle,
+            compiled_index=compiled_index,
             url=url,
             upper_method=upper_method,
             lower_headers=lower_headers,
@@ -367,7 +553,7 @@ async def _verify_single_entry(
     *,
     entry: dict[str, Any],
     sig_bytes: bytes | None,
-    bundle: dict[str, Any],
+    compiled_index: CompiledBundleIndex,
     url: str,
     upper_method: str,
     lower_headers: dict[str, str],
@@ -390,6 +576,9 @@ async def _verify_single_entry(
         or (entry["tag"] in SUPPORTED_UCP_TAGS)
         or (entry["tag"] is None and not wba_agent)
     )
+    is_payment_agent_tag = entry["tag"] in SUPPORTED_PAYMENT_AGENT_TAGS
+    is_visa_tap = entry["tag"] in ("agent-browser-auth", "agent-payer-auth")
+
     eff_agent = (ucp_origin or ucp_norm_agent) if is_ucp_candidate else (wba_agent or ucp_origin)
     eff_tag: str | None = entry["tag"] or ("ucp-rest-request" if is_ucp_candidate else None)
 
@@ -407,6 +596,9 @@ async def _verify_single_entry(
     if not eff_agent:
         return _fail("signature_agent_required", "Signature-Agent or UCP-Agent header is required.", {"signature": "invalid", "policy": "blocked"})
 
+    if compiled_index.is_key_revoked(eff_agent, keyid):
+        return _fail("key_revoked", "Signing key has been revoked.", {"signature": "unknown", "provider": "blocked", "policy": "blocked"})
+
     if not is_ucp_candidate and entry["expires"] is None:
         return _fail(
             "malformed_signature_input",
@@ -414,43 +606,44 @@ async def _verify_single_entry(
             {"signature": "invalid", "timestamp": "invalid", "policy": "blocked"},
         )
 
-    expires: int = entry["expires"] if isinstance(entry["expires"], int) else (created + MAX_WINDOW_SECONDS)
+    max_window = VISA_TAP_MAX_WINDOW_SECONDS if is_visa_tap else DEFAULT_MAX_WINDOW_SECONDS
+    expires: int = entry["expires"] if isinstance(entry["expires"], int) else (created + DEFAULT_MAX_WINDOW_SECONDS)
     now_sec = int(time.time())
 
     if created > now_sec + CLOCK_SKEW_SECONDS:
         return _fail("not_yet_valid", "Signature is not yet valid.", {"signature": "unknown", "timestamp": "not_yet_valid", "policy": "blocked"})
     if expires < now_sec - CLOCK_SKEW_SECONDS:
         return _fail("expired", "Signature is expired.", {"signature": "unknown", "timestamp": "expired", "policy": "blocked"})
-    if expires - created > MAX_WINDOW_SECONDS:
-        return _fail("window_too_long", "Signature validity window exceeds 300 seconds.", {"signature": "unknown", "timestamp": "window_too_long", "policy": "blocked"})
+    if expires - created > max_window:
+        return _fail("window_too_long", f"Signature validity window exceeds {max_window} seconds.", {"signature": "unknown", "timestamp": "window_too_long", "policy": "blocked"})
 
-    project_key = (
-        next(
-            (
-                pk
-                for pk in bundle.get("projectKeys", [])
-                if pk["kid"] == keyid and _normalize_signature_agent(pk["signatureAgent"]) == wba_agent
-            ),
-            None,
-        )
-        if not is_ucp_candidate
-        else None
-    )
+    indexed_pk = compiled_index.find_project_key(wba_agent, keyid) if not is_ucp_candidate else None
+    project_key = indexed_pk.project_key if indexed_pk else None
 
     provider: dict[str, Any] | None = None
     provider_key: dict[str, Any] | None = None
+    verifier_getter: Callable[[str | None], tuple[str, Callable[[bytes, bytes], bool]]] | None = (
+        indexed_pk.get_verifier if indexed_pk else None
+    )
+    resolved_thumbprint: str | None = indexed_pk.jwk_thumbprint if indexed_pk else None
+    resolved_via_stateless = False
 
     if not project_key:
-        cand_agents = {a for a in ((ucp_origin, ucp_norm_agent) if is_ucp_candidate else (wba_agent,)) if a}
-        for cand in bundle.get("providers", []):
-            norm_cand = _normalize_signature_agent(cand["signatureAgent"])
-            cand_orig = canonical_ucp_origin(norm_cand) if norm_cand else None
-            if (norm_cand and norm_cand in cand_agents) or (is_ucp_candidate and cand_orig and cand_orig in cand_agents):
-                pk_match = next((k for k in cand.get("keys", []) if k["kid"] == keyid), None)
-                if pk_match:
-                    provider = cand
-                    provider_key = pk_match
-                    break
+        cand_list: list[str] = []
+        if is_ucp_candidate:
+            if ucp_origin:
+                cand_list.append(ucp_origin)
+            if ucp_norm_agent and ucp_norm_agent != ucp_origin:
+                cand_list.append(ucp_norm_agent)
+        elif wba_agent:
+            cand_list.append(wba_agent)
+
+        indexed_prov = compiled_index.find_provider_key(cand_list, keyid, is_ucp_candidate)
+        if indexed_prov is not None:
+            provider = indexed_prov.provider
+            provider_key = indexed_prov.key
+            verifier_getter = indexed_prov.get_verifier
+            resolved_thumbprint = indexed_prov.jwk_thumbprint
 
         if not provider_key and is_ucp_candidate and ucp_profile_url and ucp_resolver and ucp_resolver.enabled:
             resolved_prov = await ucp_resolver.resolve_provider(ucp_profile_url, keyid)
@@ -459,9 +652,33 @@ async def _verify_single_entry(
                 if matched_k:
                     provider = resolved_prov
                     provider_key = matched_k
+                    jwk_rec = matched_k["jwk"]
+                    resolved_thumbprint = compute_jwk_thumbprint(jwk_rec)
+                    verifier_getter = lambda alg, _j=jwk_rec: load_public_jwk_verifier(_j, expected_alg=alg)
+
+        if not provider_key and wba_agent:
+            p_url = urlsplit(url)
+            exp_hostname = (p_url.hostname or "").lower()
+            exp_host = (
+                f"{exp_hostname}:{p_url.port}"
+                if p_url.port and p_url.port not in (80, 443)
+                else exp_hostname
+            )
+            stateless = _try_resolve_stateless_passport_key(
+                lower_headers=lower_headers,
+                compiled_index=compiled_index,
+                expected_agent=wba_agent,
+                required_kid=keyid,
+                expected_host=exp_host,
+            )
+            if stateless is not None:
+                provider, st_jwk, resolved_thumbprint = stateless
+                provider_key = provider["keys"][0]
+                verifier_getter = lambda alg, _j=st_jwk: load_public_jwk_verifier(_j, expected_alg=alg)
+                resolved_via_stateless = True
 
     if not project_key and not provider_key:
-        if not is_ucp_candidate and any(pk["kid"] == keyid for pk in bundle.get("projectKeys", [])):
+        if not is_ucp_candidate and compiled_index.find_any_project_key_by_kid(keyid) is not None:
             return _fail(
                 "signature_agent_mismatch",
                 f'Signature-Agent header does not match the configured Signature-Agent for project key "{keyid}".',
@@ -481,14 +698,8 @@ async def _verify_single_entry(
     if isinstance(nbf_iso, str) and parse_iso_ms(nbf_iso) > now_ms:
         return _fail("key_not_yet_valid", "Signing key is not yet valid.", {"signature": "unknown", "timestamp": "valid", "policy": "blocked"})
 
-    if not sig_bytes:
+    if not sig_bytes or verifier_getter is None or resolved_thumbprint is None:
         return _fail("bad_signature", "Signature verification failed.", {"signature": "invalid", "timestamp": "valid", "policy": "blocked"})
-
-    if project_key is not None:
-        resolved_jwk = project_key["publicJwk"]
-    else:
-        assert provider_key is not None
-        resolved_jwk = provider_key["jwk"]
 
     try:
         verify_headers = dict(lower_headers)
@@ -517,7 +728,7 @@ async def _verify_single_entry(
         base_lines.append(f'"@signature-params": {entry["canonical_sig_params"]}')
         sig_base = "\n".join(base_lines).encode("utf-8")
 
-        _, verify_fn = load_public_jwk_verifier(resolved_jwk, expected_alg=entry["alg"])
+        _, verify_fn = verifier_getter(entry["alg"])
         if not verify_fn(sig_base, sig_bytes):
             raise ValueError("crypto_mismatch")
     except Exception:
@@ -526,7 +737,7 @@ async def _verify_single_entry(
     method_has_body = upper_method in ("POST", "PUT", "PATCH")
     requires_digest = (
         (method_has_body or body_present or "content-digest" in lower_headers or "content-digest" in covered)
-        if (project_key or is_ucp_candidate)
+        if (project_key or is_ucp_candidate or entry["tag"] in ("agent-payer-auth", "agent-pay-auth"))
         else ("content-digest" in lower_headers or "content-digest" in covered)
     )
     if requires_digest and not body_digest:
@@ -544,43 +755,65 @@ async def _verify_single_entry(
         ]
     elif is_ucp_candidate:
         req_comps = ["@method", "@authority", "@path", *(["content-digest"] if requires_digest else [])]
+    elif is_payment_agent_tag:
+        req_comps = [
+            "@authority",
+            *([] if ("@path" in covered or "@request-target" in covered) else ["@path"]),
+            *(["content-digest"] if requires_digest else []),
+        ]
     else:
         req_comps = ["@authority", "signature-agent", *(["content-digest"] if requires_digest else [])]
 
-    missing = [c for c in req_comps if c not in covered]
+    missing = [c for c in req_comps if not (c == "@path" and "@request-target" in covered) and c not in covered]
     if missing:
         return _fail("weak_signature_profile", f"Signature does not cover: {', '.join(missing)}", {"signature": "valid", "timestamp": "valid", "policy": "blocked"})
 
     tag_ok = (
         eff_tag is not None and (eff_tag in SUPPORTED_UCP_TAGS or eff_tag in SUPPORTED_WBA_TAGS)
         if is_ucp_candidate
-        else eff_tag is not None and eff_tag in SUPPORTED_WBA_TAGS
+        else eff_tag is not None and (eff_tag in SUPPORTED_WBA_TAGS or eff_tag in SUPPORTED_PAYMENT_AGENT_TAGS)
     )
     if not tag_ok or not eff_tag:
         return _fail("unsupported_tag", "Signature tag is missing or unsupported.", {"signature": "valid", "timestamp": "valid", "policy": "blocked"})
     if expected_tag and eff_tag != expected_tag:
         return _fail("tag_mismatch", "Signature tag does not match expectedTag.", {"signature": "valid", "timestamp": "valid", "policy": "blocked"})
 
-    replay_digest = hashlib.sha256(f"jwk:{eff_agent}:{keyid}\0".encode("utf-8") + sig_bytes).hexdigest()
+    replay_digest = _signature_digest(f"jwk:{eff_agent}:{keyid}", sig_bytes, entry["nonce"])
     if not await replay_store.consume(replay_digest, (expires + CLOCK_SKEW_SECONDS) * 1000):
-        return _fail("replay_detected", "This signature has already been used.", {"signature": "valid", "timestamp": "valid", "replay": "detected", "policy": "blocked"})
+        return _fail("replay_detected", "This signature or nonce has already been used.", {"signature": "valid", "timestamp": "valid", "replay": "detected", "policy": "blocked"})
 
     protocol = "web-bot-auth"
+    sub_protocol = "web-bot-auth"
     if is_ucp_candidate:
         ucp_host = urlsplit(ucp_profile_url).hostname if ucp_profile_url else ""
         protocol = "google_ucp" if (ucp_host and is_google_ucp_host(ucp_host)) else "ucp"
+        sub_protocol = protocol
+    elif is_visa_tap:
+        sub_protocol = "visa_tap"
+    elif eff_tag == "agent-pay-auth":
+        sub_protocol = "mastercard_agent_pay"
+    elif eff_tag == "wimse-http-sig":
+        sub_protocol = "wimse"
+    elif eff_tag == "aauth":
+        sub_protocol = "aauth"
 
     return {
         "status": "valid",
         "protocol": protocol,
+        "subProtocol": sub_protocol,
         "provider": provider,
         "projectKey": project_key,
         "signatureAgent": eff_agent,
         "ucpProfileUrl": ucp_profile_url,
         "keyid": keyid,
+        "jwkThumbprint": resolved_thumbprint,
         "tag": eff_tag,
+        "nonce": entry["nonce"],
         "contentDigest": body_digest,
         "contentDigestCovered": ("content-digest" in covered) and bool(body_digest),
         "created": created,
         "expires": expires,
+        "rawSignatureInput": f'{entry["label"]}={entry["canonical_sig_params"]}',
+        "signatureSha256": hashlib.sha256(sig_bytes).hexdigest(),
+        "resolvedViaStatelessPassport": resolved_via_stateless,
     }

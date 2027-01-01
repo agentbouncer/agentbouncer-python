@@ -1,26 +1,46 @@
-#/src/agentbouncer_sdk/integrations.py
+# src/agentbouncer_sdk/integrations.py
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any, Generator
+
+import httpx
 
 from .signer import AgentBouncerSigner
 
 if TYPE_CHECKING:
-    import httpx
     import requests
 
 AgentBouncerHttpxAuth = Any
 AgentBouncerRequestsAuth = Any
 
 
-def create_httpx_auth(signer: AgentBouncerSigner, *, access_token: str | None = None) -> AgentBouncerHttpxAuth:
-    try:
-        import httpx
-    except ImportError as exc:
-        raise ImportError(
-            'httpx is required for httpx_auth(). Install it with: pip install "agentbouncer-sdk"'
-        ) from exc
+class ReleaseOnClose(httpx.AsyncByteStream):
+    def __init__(self, stream: httpx.AsyncByteStream) -> None:
+        self._stream: httpx.AsyncByteStream | None = stream
 
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        if self._stream is None:
+            raise httpx.StreamClosed()
+        return self._stream.__aiter__()
+
+    async def aclose(self) -> None:
+        stream, self._stream = self._stream, None
+        if stream is not None:
+            await stream.aclose()
+
+
+async def release_closed_stream(response: httpx.Response) -> None:
+    stream = response.stream
+    if (
+        not response.is_closed
+        and isinstance(stream, httpx.AsyncByteStream)
+        and not isinstance(stream, ReleaseOnClose)
+    ):
+        response.stream = ReleaseOnClose(stream)
+
+
+def create_httpx_auth(signer: AgentBouncerSigner, *, access_token: str | None = None) -> AgentBouncerHttpxAuth:
     class _HttpxAuth(httpx.Auth):
         requires_request_body = True
 

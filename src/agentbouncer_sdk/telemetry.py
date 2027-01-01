@@ -10,7 +10,6 @@ from typing import Any
 
 import httpx
 
-from .jwk_crypto import now_iso_utc
 from .types import VerificationResult
 
 
@@ -103,7 +102,8 @@ class TelemetryBuffer:
             return
 
         has_passports = len(result.passports) > 0
-        include_sample = (not result.allowed) or (not result.verified) or has_passports
+        il = result.identity_layers
+        include_sample = (not result.allowed) or (not result.verified) or has_passports or (il is not None)
         item: dict[str, Any] = {
             "fingerprint": fp,
             "startedAt": ts,
@@ -137,6 +137,8 @@ class TelemetryBuffer:
                     }
                     for p in result.passports[:10]
                 ]
+            if il is not None:
+                sample["identityLayers"] = il.to_dict()
             item["sample"] = sample
 
         self._aggregates[fp] = item
@@ -177,7 +179,6 @@ class TelemetryBuffer:
                 try:
                     ack = res.json()
                 except ValueError:
-                    # An unreadable acknowledgement cannot confirm delivery.
                     pass
             ok = (
                 res.status_code == 200
@@ -194,6 +195,12 @@ class TelemetryBuffer:
                     self._pending = None
                 raise RuntimeError(f"telemetry_delivery_failed:{res.status_code}")
             self._pending = None
+
+    async def flush_buffered(self) -> None:
+        for _ in range(2):
+            if self._pending is None and not self._aggregates:
+                return
+            await self.flush()
 
     async def aclose(self) -> None:
         self._closed = True

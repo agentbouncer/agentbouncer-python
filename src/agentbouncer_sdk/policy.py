@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from .mandates import SYBIL_RESISTANCE_RANK, ThreeLayerIdentityContext
 from .types import AccessDecision, OAuthResult
 
 NON_SPOOFING_REASONS = frozenset({"unknown_keyid", "unsupported_tag"})
@@ -25,6 +26,7 @@ def evaluate_policy(
     signature: dict[str, Any],
     oauth: OAuthResult,
     verified_passport_schemes: list[str] | None = None,
+    identity: ThreeLayerIdentityContext | None = None,
 ) -> AccessDecision:
     schemes = verified_passport_schemes or []
     sig_status = signature.get("status", "absent")
@@ -41,6 +43,16 @@ def evaluate_policy(
     if sig_provider and sig_provider.get("status") in ("SUSPENDED", "BANNED", "FRAUD", "REVOKED"):
         return _deny("provider_blocked")
 
+    if identity is not None and identity.principal.sanctioned:
+        return _deny("principal_blocked")
+
+    if (
+        identity is not None
+        and identity.intent_mandate.present
+        and identity.intent_mandate.constraint_check == "violated"
+    ):
+        return _deny(identity.intent_mandate.violation_reason or "intent_mandate_violated")
+
     matching = [
         r for r in policy.get("rules", []) if _matches(r.get("actions", []), action) and _matches(r.get("tools", []), tool)
     ]
@@ -53,6 +65,8 @@ def evaluate_policy(
     blocked_by_freshness = False
     blocked_by_reputation = False
     blocked_by_passport = False
+    blocked_by_principal = False
+    blocked_by_mandate = False
 
     for rule in matching:
         if rule.get("effect") != "ALLOW":
@@ -64,6 +78,22 @@ def evaluate_policy(
         if req_passports and not all(s in schemes for s in req_passports):
             blocked_by_passport = True
             continue
+
+        min_sybil = rule.get("minPrincipalSybilResistance", "NONE")
+        if min_sybil != "NONE":
+            actual_sybil = identity.principal.sybil_resistance if identity is not None else "NONE"
+            if SYBIL_RESISTANCE_RANK.get(actual_sybil, 0) < SYBIL_RESISTANCE_RANK.get(min_sybil, 0):
+                blocked_by_principal = True
+                continue
+
+        if rule.get("requireIntentMandate"):
+            if (
+                identity is None
+                or not identity.intent_mandate.verified
+                or identity.intent_mandate.constraint_check != "satisfied"
+            ):
+                blocked_by_mandate = True
+                continue
 
         cred = rule.get("credential")
         needs_sig = cred in ("signature", "signature_and_oauth")
@@ -82,7 +112,11 @@ def evaluate_policy(
                         blocked_by_reputation = True
                         continue
                 else:
-                    if sig_provider.get("trustScore", 0) < min_trust or sig_provider.get("abuseScore", 0) > max_abuse:
+                    eff_abuse = max(
+                        int(sig_provider.get("abuseScore", 0)),
+                        identity.principal.principal_abuse_score if identity is not None else 0,
+                    )
+                    if sig_provider.get("trustScore", 0) < min_trust or eff_abuse > max_abuse:
                         blocked_by_reputation = True
                         continue
             elif not needs_sig:
@@ -143,6 +177,10 @@ def evaluate_policy(
     return _deny(
         "fresh_snapshot_required"
         if blocked_by_freshness
+        else "intent_mandate_required"
+        if blocked_by_mandate
+        else "principal_anchor_required"
+        if blocked_by_principal
         else "passport_required"
         if blocked_by_passport
         else "reputation_threshold_not_met"

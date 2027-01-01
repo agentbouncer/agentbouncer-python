@@ -10,7 +10,7 @@ import time
 from typing import Any, Awaitable, Callable, Literal, Mapping, Sequence
 from urllib.parse import urlsplit
 
-from .contracts import canonical_signature_agent
+from .contracts import canonical_signature_agent, validate_public_jwk
 from .jwk_crypto import (
     SUPPORTED_JWS_ALGS,
     compute_jwk_thumbprint,
@@ -30,8 +30,22 @@ AgentKitVerifier = Callable[[str, str, str], Awaitable[dict[str, Any]]]
 _SAFE_SKYFIRE_ALGS = ("EdDSA", "ES256", "ES384", "ES512", "RS256", "RS384", "RS512", "PS256")
 _DEFAULT_ACP_VERSIONS = ("2026-04-17", "2026-01-30")
 _BEARER_STRICT_RE = re.compile(r"^Bearer[ \t]+([^\s]+)$", re.IGNORECASE)
-_DEFAULT_AGENTKIT_ISSUED_AT_TTL_MS = 5 * 60 * 1000  # 5 minutes per @worldcoin/agentkit spec
+_DEFAULT_AGENTKIT_ISSUED_AT_TTL_MS = 5 * 60 * 1000
 _CLOCK_SKEW_MS = 30_000
+
+_FORBIDDEN_PASSPORT_TYPS = frozenset(
+    {
+        "agent-intent-mandate+jwt",
+        "verifiable-intent+jwt",
+        "verifiable-intent+sd-jwt",
+        "txn-token+jwt",
+        "transaction-token+jwt",
+        "secevent+jwt",
+        "agentbouncer-policy-bundle+jws",
+        "agentbouncer-threat-delta+jws",
+        "agentbouncer-receipt+jws",
+    }
+)
 
 
 def _is_compatible_typ(configured: str, actual_typ: str | None) -> bool:
@@ -167,7 +181,6 @@ def verify_local_oauth_token(bundle: Mapping[str, Any], raw_token: str | None) -
 
 
 def _decode_agentkit_payload(raw_header: str) -> dict[str, Any] | None:
-    """Decode raw JSON, standard Base64 (btoa used by @worldcoin/agentkit >= 0.2.x), or Base64URL."""
     trimmed = raw_header.strip()
     if not trimmed or len(trimmed) > 16_384:
         return None
@@ -401,7 +414,13 @@ def _inspect_portable_passport(
 
     unverified_scheme = "portable_jwt_passport"
     try:
-        _, unv_payload = decode_unverified_jwt(token)
+        unv_hdr, unv_payload = decode_unverified_jwt(token)
+        raw_typ = unv_hdr.get("typ")
+        norm_typ = raw_typ.strip().lower().removeprefix("application/") if isinstance(raw_typ, str) else None
+        if norm_typ and norm_typ in _FORBIDDEN_PASSPORT_TYPS:
+            return AgentPassportEvidence("portable_jwt_passport", "PORTABLE_PASSPORT", "header", "invalid", "unknown", score=0, claims={"reason": "token_type_confusion"})
+        if isinstance(unv_payload.get("constraints"), dict) and unv_payload.get("passport_scheme") is None:
+            return AgentPassportEvidence("portable_jwt_passport", "PORTABLE_PASSPORT", "header", "invalid", "unknown", score=0, claims={"reason": "token_type_confusion"})
         issuer_name = unv_payload.get("iss")
         if not isinstance(issuer_name, str) or not issuer_name:
             raise ValueError("missing_iss")
@@ -434,8 +453,13 @@ def _inspect_portable_passport(
 
         raw_cnf = payload.get("cnf")
         cnf = raw_cnf if isinstance(raw_cnf, dict) else None
+        embedded_jwk_jkt: str | None = None
+        if isinstance(cnf, dict) and isinstance(cnf.get("jwk"), Mapping):
+            embedded_jwk_jkt = compute_jwk_thumbprint(validate_public_jwk(cnf["jwk"]))
+
+        expected_jkt = cnf["jkt"] if (isinstance(cnf, dict) and isinstance(cnf.get("jkt"), str)) else embedded_jwk_jkt
         raw_sig_agent_claim = payload.get("sig_agent")
-        has_pop = (isinstance(cnf, dict) and isinstance(cnf.get("jkt"), str)) or isinstance(raw_sig_agent_claim, str)
+        has_pop = bool(expected_jkt) or isinstance(raw_sig_agent_claim, str)
 
         aud = payload.get("aud")
         if aud is not None:
@@ -452,8 +476,8 @@ def _inspect_portable_passport(
         raw_scheme = payload.get("passport_scheme")
         scheme = raw_scheme if isinstance(raw_scheme, str) and raw_scheme in trusted["schemes"] else trusted["schemes"][0]
 
-        if isinstance(cnf, dict) and isinstance(cnf.get("jkt"), str):
-            if not signer_jwk_thumbprint or cnf["jkt"] != signer_jwk_thumbprint:
+        if expected_jkt is not None:
+            if not signer_jwk_thumbprint or expected_jkt != signer_jwk_thumbprint:
                 return AgentPassportEvidence(scheme, "PORTABLE_PASSPORT", "header", "invalid", trusted["issuer"], subject=sub[:300], score=0, claims={"reason": "cnf_jkt_mismatch"})
 
         if isinstance(raw_sig_agent_claim, str):
@@ -467,9 +491,13 @@ def _inspect_portable_passport(
         human_id = raw_hid[:300] if isinstance(raw_hid, str) else None
         raw_atype = payload.get("assertion_type")
         a_type = raw_atype[:80] if isinstance(raw_atype, str) else "PORTABLE_PASSPORT"
+        raw_anchor = payload.get("anchor_id")
+        claims_out: dict[str, Any] = {"popBound": has_pop}
+        if isinstance(raw_anchor, str) and raw_anchor.strip():
+            claims_out["anchorId"] = raw_anchor.strip()[:160]
 
         return AgentPassportEvidence(
-            scheme, a_type, "header", "verified", trusted["issuer"], subject=sub[:300], human_id=human_id, score=score, claims={"popBound": has_pop}
+            scheme, a_type, "header", "verified", trusted["issuer"], subject=sub[:300], human_id=human_id, score=score, claims=claims_out
         )
     except Exception:
         return AgentPassportEvidence(unverified_scheme, "PORTABLE_PASSPORT", "header", "invalid", trusted["issuer"], score=0, claims={"reason": "passport_signature_invalid"})
@@ -508,12 +536,15 @@ async def resolve_request_passports(
         except Exception:
             thumbprint = None
 
+    has_stateless_bundle_passport = False
     if provider and provider.get("passports"):
         for item in provider["passports"]:
             if item.get("status", "ACTIVE") != "ACTIVE":
                 continue
             if item.get("expiresAt") and parse_iso_ms(item["expiresAt"]) <= now_ms:
                 continue
+            if item.get("assertionType") == "STATELESS_CNF_JWK_PASSPORT":
+                has_stateless_bundle_passport = True
             passports.append(
                 AgentPassportEvidence(
                     scheme=item["scheme"],
@@ -558,7 +589,6 @@ async def resolve_request_passports(
                 )
             )
 
-    # World Agent Pass (https://auth.world.org / https://world.org/oidc/acr/*)
     is_world_iss = oauth.issuer in ("https://auth.world.org", "https://sandbox.auth.world.org")
     is_world_acr = isinstance(oauth.acr, str) and oauth.acr.startswith("https://world.org/oidc/acr/")
     if oauth.authenticated and (is_world_iss or is_world_acr):
@@ -617,15 +647,16 @@ async def resolve_request_passports(
     elif oauth.authenticated and oauth.workload_type == "autonomous_app":
         passports.append(AgentPassportEvidence("enterprise_oidc", "AUTONOMOUS_AGENT_WORKLOAD", "oauth", "verified", oauth.issuer or "oidc", subject=oauth.client_id or oauth.sub, score=80))
 
-    portable = _inspect_portable_passport(
-        raw_header=lower_headers.get("agent-passport") or lower_headers.get("sec-agent-passport"),
-        bundle=bundle,
-        expected_host=expected_host,
-        signature_agent=signature_agent,
-        signer_jwk_thumbprint=thumbprint,
-    )
-    if portable:
-        passports.append(portable)
+    if not has_stateless_bundle_passport:
+        portable = _inspect_portable_passport(
+            raw_header=lower_headers.get("agent-passport") or lower_headers.get("sec-agent-passport"),
+            bundle=bundle,
+            expected_host=expected_host,
+            signature_agent=signature_agent,
+            signer_jwk_thumbprint=thumbprint,
+        )
+        if portable:
+            passports.append(portable)
 
     agentkit = await _inspect_world_agentkit(
         raw_header=lower_headers.get("agentkit") or lower_headers.get("x-agentkit"),
@@ -636,7 +667,7 @@ async def resolve_request_passports(
         verifier=agent_kit_verifier,
     )
     if agentkit:
-        passports.append(agentKit_ev := agentkit)  # noqa: F841
+        passports.append(agentkit)
 
     card_url = (lower_headers.get("a2a-agent-card") or lower_headers.get("x-a2a-agent-card") or "").strip()
     has_verified_a2a = any(p.scheme == "a2a_signed_card" and p.status == "verified" for p in passports)

@@ -1,4 +1,5 @@
 # src/agentbouncer_sdk/__init__.py
+from .bundle_index import CompiledBundleIndex, get_compiled_bundle_index
 from .client import (
     AgentBouncer,
     create_agent_bouncer,
@@ -26,7 +27,24 @@ from .commerce import (
 )
 from .digest import create_content_digest, verify_content_digest
 from .errors import AgentBouncerDeniedError, AgentBouncerError
-from .jwk_crypto import compute_jwk_thumbprint, generate_ed25519_jwk_pair, generate_es256_jwk_pair
+from .integrations import ReleaseOnClose, release_closed_stream
+from .jwk_crypto import (
+    canonicalize_jcs,
+    compute_jwk_thumbprint,
+    generate_ed25519_jwk_pair,
+    generate_es256_jwk_pair,
+)
+from .mandates import (
+    SYBIL_RESISTANCE_RANK,
+    IntentMandateConstraints,
+    IntentMandateLayer,
+    PrincipalAnchorLayer,
+    RunnerIdentityLayer,
+    ThreeLayerIdentityContext,
+    compute_principal_anchor_hash,
+    inspect_intent_mandate,
+    resolve_three_layer_identity,
+)
 from .mcp import (
     AgentBouncerMiddleware,
     build_mcp_www_authenticate_header,
@@ -40,6 +58,14 @@ from .oauth_and_passports import (
     create_payment_passport_verifier,
 )
 from .policy import evaluate_policy
+from .receipts import (
+    AgentActionAuditReceiptV2,
+    SignedAuditReceiptV2,
+    compute_jcs_arguments_sha256,
+    create_audit_receipt_v2,
+    sign_audit_receipt_jws,
+    verify_audit_receipt_offline,
+)
 from .signer import AgentBouncerSigner, SignedRequest, create_agent_bouncer_signer
 from .stores import (
     FilePolicySnapshotStore,
@@ -58,10 +84,12 @@ from .types import (
     VerificationResult,
 )
 
-__version__ = "1.2.1"
+__version__ = "1.3.0"
 
 __all__ = [
+    "SYBIL_RESISTANCE_RANK",
     "AccessDecision",
+    "AgentActionAuditReceiptV2",
     "AgentBouncer",
     "AgentBouncerCommerceMiddleware",
     "AgentBouncerDeniedError",
@@ -72,9 +100,12 @@ __all__ = [
     "CommerceAuditReceipt",
     "CommerceMcpRouter",
     "CommerceToolContext",
+    "CompiledBundleIndex",
     "ExtractedMcpOperation",
     "FilePolicySnapshotStore",
     "IdempotencyStore",
+    "IntentMandateConstraints",
+    "IntentMandateLayer",
     "McpGuardResult",
     "MemoryIdempotencyStore",
     "MemoryPolicySnapshotStore",
@@ -82,18 +113,27 @@ __all__ = [
     "MemoryReplayStore",
     "OAuthResult",
     "PolicyBundleSnapshot",
+    "PrincipalAnchorLayer",
+    "ReleaseOnClose",
+    "RunnerIdentityLayer",
+    "SignedAuditReceiptV2",
     "SignedRequest",
     "StoredIdempotentResponse",
+    "ThreeLayerIdentityContext",
     "VerificationResult",
     "__version__",
     "build_acp_discovery_document",
     "build_commerce_audit_receipt",
     "build_mcp_www_authenticate_header",
     "build_ucp_discovery_profile",
+    "canonicalize_jcs",
+    "compute_jcs_arguments_sha256",
     "compute_jwk_thumbprint",
+    "compute_principal_anchor_hash",
     "create_acp_passport_verifier",
     "create_agent_bouncer",
     "create_agent_bouncer_signer",
+    "create_audit_receipt_v2",
     "create_commerce_mcp_router",
     "create_content_digest",
     "create_mcp_denial_response",
@@ -105,13 +145,19 @@ __all__ = [
     "format_ucp_mcp_tool_result",
     "generate_ed25519_jwk_pair",
     "generate_es256_jwk_pair",
+    "get_compiled_bundle_index",
     "get_mcp_verification",
     "get_required_oauth_scopes",
+    "inspect_intent_mandate",
     "is_oauth_required",
     "is_oauth_scope_denied",
+    "release_closed_stream",
+    "resolve_three_layer_identity",
     "sign_acp_order_webhook",
+    "sign_audit_receipt_jws",
     "sign_ucp_order_webhook",
     "verify_acp_webhook_signature",
+    "verify_audit_receipt_offline",
     "verify_content_digest",
     "verify_mcp_request",
 ]

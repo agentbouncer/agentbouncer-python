@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Literal, Mapping
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, Mapping
+
+if TYPE_CHECKING:
+    from .mandates import ThreeLayerIdentityContext
 
 
 @dataclass
@@ -102,11 +105,15 @@ class VerificationResult:
     hint: dict[str, Any] | None = None
     policy: dict[str, Any] | None = None
     passports: list[AgentPassportEvidence] = field(default_factory=list)
+    identity_layers: ThreeLayerIdentityContext | None = None
+    caller_proof: dict[str, Any] | None = None
     unverified_signature: dict[str, Any] | None = None
     tag: str | None = None
     expected_tag: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        il = self.identity_layers
+        layers_dict = il.to_dict() if il is not None else None
         return {
             "decisionId": self.decision_id,
             "verifiedAt": self.verified_at,
@@ -125,6 +132,8 @@ class VerificationResult:
             "hint": self.hint,
             "policy": self.policy,
             "passports": [p.to_dict() for p in self.passports],
+            "identityLayers": layers_dict,
+            "callerProof": self.caller_proof,
             "unverifiedSignature": self.unverified_signature,
             "tag": self.tag,
             "expectedTag": self.expected_tag,
@@ -159,6 +168,9 @@ class ExtractedMcpOperation:
     method: str
     action: str
     tool: str | None
+    clean_arguments: dict[str, Any] | None = None
+    jcs_arguments_sha256: str | None = None
+    embedded_mandate_jwt: str | None = None
 
 
 @dataclass(frozen=True)
